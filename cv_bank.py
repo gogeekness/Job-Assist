@@ -81,6 +81,13 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip()
 
 
+def _kw_in_text(kw: str, text: str) -> bool:
+    """Whole-word/phrase match -- a bare substring check lets a short
+    keyword like "rag" false-hit inside an unrelated word (e.g. "RAG"
+    matching inside "leveraging")."""
+    return re.search(r"\b" + re.escape(kw) + r"\b", text) is not None
+
+
 def _file_age_days(path: Path) -> Optional[float]:
     try:
         mtime = path.stat().st_mtime
@@ -235,7 +242,7 @@ def _extract_skill_tags(text: str) -> List[str]:
     tex/odt bullets, which (unlike the CSV) have no authored skill-tag
     column of their own."""
     lower = text.lower()
-    return [kw for kw in keyword_weights() if kw in lower]
+    return [kw for kw in keyword_weights() if _kw_in_text(kw, lower)]
 
 
 def load_tex_bullets(tex_dir: Path = None) -> List[dict]:
@@ -379,7 +386,7 @@ def _bucket_keys(text: str, kw_weights: dict = None) -> List[str]:
     if kw_weights is None:
         kw_weights = keyword_weights()
     lower = text.lower()
-    keys = [kw for kw in kw_weights if kw in lower]
+    keys = [kw for kw in kw_weights if _kw_in_text(kw, lower)]
     if not keys:
         words = [w for w in re.findall(r"[a-zA-Z]{4,}", lower)][:3]
         keys = words
@@ -600,7 +607,7 @@ def score_bullets(job_text: str, bullets: Optional[List[dict]] = None) -> List[d
             b.get("category", ""), " ".join(b.get("skill_tags", [])),
             b.get("jd_keyword_notes", ""), bullet_text(b),
         ]).lower()
-        s = sum(kw_weights.get(kw, 3) for kw in kw_weights if kw in hay and kw in lower)
+        s = sum(kw_weights.get(kw, 3) for kw in kw_weights if _kw_in_text(kw, hay) and _kw_in_text(kw, lower))
         if s > 0:
             # CSV is the curated, non-duplicative primary source (vs. the
             # much larger pool of near-duplicate bullets pulled from ~300
