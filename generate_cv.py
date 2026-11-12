@@ -624,7 +624,16 @@ def build_skill_categories(bullets: list) -> list:
         used.update(matched)  # accounted for even if dropped below as redundant -- must not leak into "Other"
         items = [kw for kw in matched if not _skill_redundant_with_label(kw, label)]
         if items:
-            categories.append({"label": latex_escape(label), "skills": [latex_escape(_display_skill_name(i)) for i in items]})
+            # two keyword spellings (e.g. "tcp/ip" and "tcp ip") can share
+            # one display name -- show it once, not once per spelling
+            seen_display = set()
+            display_items = []
+            for i in items:
+                name = _display_skill_name(i)
+                if name.lower() not in seen_display:
+                    seen_display.add(name.lower())
+                    display_items.append(name)
+            categories.append({"label": latex_escape(label), "skills": [latex_escape(n) for n in display_items]})
     # only show leftover tags that are real recognized tech keywords --
     # the CSV's "Core Skill Tags" column also carries internal
     # classification words (e.g. "ownership", "proxies") never meant to
@@ -632,7 +641,14 @@ def build_skill_categories(bullets: list) -> list:
     leftover = sorted((matched_tags - used) & set(cv_bank.keyword_weights()))
     if leftover:
         other_label = "Sonstiges" if _active_lang() == "de" else "Other"
-        categories.append({"label": other_label, "skills": [latex_escape(_display_skill_name(i)) for i in leftover[:8]]})
+        seen_display = set()
+        display_items = []
+        for i in leftover:
+            name = _display_skill_name(i)
+            if name.lower() not in seen_display:
+                seen_display.add(name.lower())
+                display_items.append(name)
+        categories.append({"label": other_label, "skills": [latex_escape(n) for n in display_items[:8]]})
     return categories
 
 
@@ -1181,8 +1197,13 @@ def generate_for_job(job_id: int, on_progress=None) -> dict:
     jtext = job_text(job)
     bullets = cv_bank.build_bullet_store()
 
+    # Unlike the Experience section's top-24 detail bullets, the Skills
+    # line uses the full positively-scoring pool -- it's cheaper to trim
+    # an over-full skills line by hand than to notice a skill silently
+    # missing, and capping to 24 here let near-duplicate bullets crowd
+    # out tags that only appeared on one or two lower-ranked bullets.
     all_bullets_for_skills = cv_bank.dedupe_by_similarity_group(cv_bank.score_bullets(jtext, bullets))
-    skill_categories = build_skill_categories(all_bullets_for_skills[:24])
+    skill_categories = build_skill_categories(all_bullets_for_skills)
 
     dir_name = f"{slugify(job.get('company'))}_{slugify(job.get('title'))}_{job_id}"
     cv_outdir = profile_mod.generated_cv_dir() / dir_name
