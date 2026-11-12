@@ -296,7 +296,7 @@ def _rank_bullets_with_fallback(bullets: list, jtext: str) -> list:
             b.get("category", ""), " ".join(b.get("skill_tags", [])),
             b.get("jd_keyword_notes", ""), cv_bank.bullet_text(b),
         ]).lower()
-        s = sum(kw_weights.get(kw, 3) for kw in kw_weights if kw in hay and kw in lower)
+        s = sum(kw_weights.get(kw, 3) for kw in kw_weights if cv_bank._kw_in_text(kw, hay) and cv_bank._kw_in_text(kw, lower))
         scored.append({**b, "match_score": s})
     scored.sort(key=lambda b: (
         -b["match_score"],
@@ -497,7 +497,7 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
         for pin in bullet_pins:
             if pin.get("position_key") != this_pos_key:
                 continue
-            if not any(kw in jtext_lower for kw in pin.get("trigger_keywords", [])):
+            if not any(cv_bank._kw_in_text(kw, jtext_lower) for kw in pin.get("trigger_keywords", [])):
                 continue
             bid = pin.get("bullet_id")
             pinned = bullets_by_id.get(bid)
