@@ -387,6 +387,100 @@ def llm_recommend_bullets(job: dict, timeline: list, on_progress=None):
         return None
 
 
+# generate_cv.txt asks the LLM not to pick two bullets that restate the same
+# headline fact -- a soft ask it doesn't reliably follow (esp. a smaller
+# local model on an already-long prompt), so this is the deterministic
+# backstop. Generic text similarity (cv_bank.SIMILARITY_THRESHOLD and
+# friends) is too noisy for this: every detail bullet shares SOME
+# vocabulary with its own position's summary line, so a blanket
+# similarity-to-summary threshold flags as many genuinely distinct
+# bullets as genuinely redundant ones (checked against the real bullet
+# bank). What the real duplicates had in common instead was a shared
+# RARE, concrete marker -- the same scale figure ("50+ servers" said
+# twice) or the same named tier ("Tier 3" said twice) -- which is a much
+# higher-precision signal than overall wording overlap.
+_NOTABLE_NUM_RE = re.compile(
+    r"\b(\d+)\+?\s*(?:[a-z]+\s+){0,4}?"
+    r"(server|system|case|problem|cluster|node|machine|escalation|endpoint|tape|vm|deployment)s?\b",
+    re.I,
+)
+_NOTABLE_TIER_RE = re.compile(r"\btier\s*\d+\b", re.I)
+
+_OVERLAP_STOPWORDS = frozenset(
+    "a an the and or of to for with on in at as by is are was were be been being "
+    "this that these those i we you he she it they my our your their his her its "
+    "so very really also just".split()
+)
+_OVERLAP_WORD_RE = re.compile(r"[a-z0-9+]+")
+
+
+def _notable_phrases(text: str) -> set:
+    """Rare, concrete 'headline fact' markers (a scale figure or a named
+    tier) found in one bullet's actual rendered text -- see the module
+    note above _NOTABLE_NUM_RE for why this, not generic similarity."""
+    low = (text or "").lower()
+    found = set()
+    for m in _NOTABLE_NUM_RE.finditer(low):
+        found.add(("num", m.group(1), m.group(2)))
+    for m in _NOTABLE_TIER_RE.finditer(low):
+        found.add(("tier", m.group(0).replace(" ", "")))
+    return found
+
+
+def _word_overlap(a: str, b: str) -> float:
+    """Jaccard similarity on significant words -- only used to break a
+    tie between two bullets that already share a _notable_phrases hit,
+    never as the dedup trigger itself (see the note above that function)."""
+    wa = {w for w in _OVERLAP_WORD_RE.findall((a or "").lower())
+          if w not in _OVERLAP_STOPWORDS and len(w) > 1}
+    wb = {w for w in _OVERLAP_WORD_RE.findall((b or "").lower())
+          if w not in _OVERLAP_STOPWORDS and len(w) > 1}
+    if not wa or not wb:
+        return 0.0
+    return len(wa & wb) / len(wa | wb)
+
+
+def _add_detail_bullet(detail_texts: list, detail_texts_raw: list, detail_ids: list,
+                        used_phrases: dict, summary_text: str,
+                        text: str, raw: str, bid: str, score) -> None:
+    """Appends (text, raw, (bid, score)) to the three parallel lists --
+    unless this candidate's _notable_phrases already belong to the
+    position's own summary line or to an already-kept detail bullet, in
+    which case it's a restatement of an already-shown fact and gets
+    merged instead of repeated:
+      - shared with the SUMMARY: the summary is always shown and never
+        dropped, so the candidate is simply skipped (the caller's loop
+        moves on to the next-ranked bullet, so the budget still fills
+        from a bullet that adds something new).
+      - shared with an already-kept DETAIL bullet: keep whichever of the
+        two overlaps LESS with the summary (see _word_overlap) -- the
+        more distinct, less-redundant pick -- replacing the kept one in
+        place if the new candidate wins, otherwise skipping the new one.
+    `used_phrases` is the caller's per-position tracking dict (keyed by
+    "_summary_" for the seeded summary entry, else by the detail bullet's
+    index in `detail_texts` at the time its phrases were recorded) --
+    callers must seed it with `{"_summary_": _notable_phrases(summary_text)}`
+    before the first call for a given position."""
+    phrases = _notable_phrases(raw)
+    if phrases:
+        if phrases & used_phrases.get("_summary_", set()):
+            return
+        for idx, existing_phrases in list(used_phrases.items()):
+            if idx == "_summary_" or not (phrases & existing_phrases):
+                continue
+            existing_raw = detail_texts_raw[idx]
+            if _word_overlap(raw, summary_text) < _word_overlap(existing_raw, summary_text):
+                detail_texts[idx] = text
+                detail_texts_raw[idx] = raw
+                detail_ids[idx] = (bid, score)
+                used_phrases[idx] = phrases
+            return
+    detail_texts.append(text)
+    detail_texts_raw.append(raw)
+    detail_ids.append((bid, score))
+    used_phrases[len(detail_texts) - 1] = phrases
+
+
 def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_droppable: bool = False,
                            llm_recommendation: dict = None, llm_placement: dict = None,
                            excluded_ids: set = None, bullets: list = None):
@@ -453,6 +547,7 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 bullets_by_id.get(pos["summary_bullet_id"])
             summary_text = cv_bank.bullet_text(summary_bullet) if summary_bullet else pos["summary_text"]
             detail_texts, detail_texts_raw, detail_ids = [], [], []
+            used_phrases = {"_summary_": _notable_phrases(summary_text)}
             for bid in rec.get("detail_bullet_ids", []):
                 # target["max"] is a hard ceiling, not just prompt guidance
                 # the LLM might overshoot -- stop taking picks once hit,
@@ -465,14 +560,14 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 raw = pick_variant_text(b, jtext)
                 text = latex_escape(raw)
                 if text:
-                    detail_texts.append(text)
-                    detail_texts_raw.append(raw)
                     # score_bullets() only returns a bullet that scores > 0 or
                     # is anchored -- a zero-score, non-anchored bullet (a
                     # valid LLM pick, just one with no keyword overlap) comes
                     # back as an empty list, not a 0.
                     _scored = cv_bank.score_bullets(jtext, [b])
-                    detail_ids.append((bid, _scored[0]["match_score"] if _scored else 0))
+                    score = _scored[0]["match_score"] if _scored else 0
+                    _add_detail_bullet(detail_texts, detail_texts_raw, detail_ids,
+                                        used_phrases, summary_text, text, raw, bid, score)
         else:
             if drop_droppable and target.get("droppable"):
                 continue
@@ -480,6 +575,7 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
             summary_text = pos["summary_text"]
             ranked_bullets = _rank_bullets_with_fallback(pos["bullets"], jtext)
             detail_texts, detail_texts_raw, detail_ids = [], [], []
+            used_phrases = {"_summary_": _notable_phrases(summary_text)}
             for b in ranked_bullets:
                 if b["id"] == pos["summary_bullet_id"] or b["id"] in excluded:
                     continue
@@ -488,9 +584,9 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 raw = pick_variant_text(b, jtext)
                 text = latex_escape(raw)
                 if text:
-                    detail_texts.append(text)
-                    detail_texts_raw.append(raw)
-                    detail_ids.append((b["id"], b.get("match_score", 0)))
+                    _add_detail_bullet(detail_texts, detail_texts_raw, detail_ids,
+                                        used_phrases, summary_text, text, raw,
+                                        b["id"], b.get("match_score", 0))
 
         this_pos_key = position_key(pos["employer"], pos["position_title"])
         jtext_lower = (jtext or "").lower()
@@ -579,9 +675,9 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 raw = pick_variant_text(b, jtext)
                 text = latex_escape(raw)
                 if text:
-                    detail_texts.append(text)
-                    detail_texts_raw.append(raw)
-                    detail_ids.append((b["id"], b.get("match_score", 0)))
+                    _add_detail_bullet(detail_texts, detail_texts_raw, detail_ids,
+                                        used_phrases, summary_text, text, raw,
+                                        b["id"], b.get("match_score", 0))
 
         groups.append({
             "employer": latex_escape(pos["employer"]),

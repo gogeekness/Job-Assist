@@ -14,6 +14,11 @@ for THIS specific job): the 1-3 most recent/relevant roles typically get 3-5 det
 short-tenure or less relevant roles typically get 0-2. Page 1 should hold roughly the 3 most recent
 positions; the rest go on page 2. Never invent a bullet -- only use the exact [ID]s listed above.
 
+Avoid picking two bullets for the same position that restate the same core fact in different words --
+e.g. two bullets both built around the same headline number or the same named responsibility add
+nothing the second time. When two candidates compete for the same underlying fact, keep only the one
+with the most distinct, concrete detail and drop the other.
+
 Respond with ONLY valid JSON, no markdown fences, exactly one entry per position above, in this shape:
 {"positions": [
   {"period": "<period exactly as given above>", "summary_bullet_id": "<ID to use as the one-line summary>",
