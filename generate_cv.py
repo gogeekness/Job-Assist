@@ -547,6 +547,20 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 and pos_score >= target.get("earlier_threshold", EARLIER_SCORE_THRESHOLD)):
             is_earlier = False
 
+        # Same safety net, opposite direction: a "situational"/"minor"
+        # position is the profile owner's own calibration that it should
+        # stay brief by default and only earn a full entry when THIS job
+        # actually calls for its specialty (e.g. Abacus/HPC should only
+        # go full for an HPC/cluster-heavy posting). The LLM's placement
+        # call doesn't reliably hold that line either -- it can place one
+        # "full" on a job with no real keyword evidence for the
+        # specialty at all. Mirror the anchor/core guard above rather
+        # than trusting "full" unconditionally.
+        if (not is_earlier and pos_placement == "full" and mode != "llm"
+                and target.get("priority_tier") in ("situational", "minor")
+                and pos_score < target.get("earlier_threshold", EARLIER_SCORE_THRESHOLD)):
+            is_earlier = True
+
         final_earlier = chron_idx >= EARLIER_PROTECTED_RECENT_COUNT and is_earlier
 
         # Safety net: the LLM sometimes places a position "full" but still
