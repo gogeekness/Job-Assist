@@ -20,6 +20,7 @@ import os
 import profile
 import re
 import shutil
+import sqlite3
 import sys
 import threading
 import uuid
@@ -446,21 +447,51 @@ def _parse_job_date(value: str):
     except (TypeError, ValueError):
         return None
 
+def _protected_job_ids_all_profiles() -> set:
+    """Job IDs with a generated/approved CV or saved notes in ANY profile,
+    not just whichever one is currently active. `jobs` is one table shared
+    by every profile, but cv_status/notes live in each profile's own,
+    separate job_state.db -- checking only the active profile's view (as
+    this used to) means a job with real, kept work under profile A looks
+    perfectly safe to hard-delete from the shared table while profile B
+    happens to be active, since B never generated a CV for it. That's a
+    real data-loss bug, not a hypothetical one: it's how several of
+    Richard's own past English CVs lost their underlying job postings
+    while a German profile was active."""
+    protected = set()
+    for pid in profile.list_profiles():
+        state_path = profile.PROFILES_DIR / pid / "job_state.db"
+        if not state_path.exists():
+            continue
+        pconn = sqlite3.connect(str(state_path))
+        try:
+            rows = pconn.execute(
+                "SELECT job_id FROM job_state WHERE cv_status IS NOT NULL "
+                "OR (notes IS NOT NULL AND notes != '')"
+            ).fetchall()
+        finally:
+            pconn.close()
+        protected.update(r[0] for r in rows)
+    return protected
+
+
 def cleanup_old_jobs(days: int) -> int:
     """Delete postings older than `days` -- prefers the actual posting
     date (date_posted) when it's present and parseable, falling back to
     created_at (when we scraped it) otherwise, since date_posted is
     entirely missing for Greenhouse, our largest source. Jobs with a
     generated/approved CV or saved notes are kept regardless of age, so
-    cleanup can't silently discard work already invested."""
+    cleanup can't silently discard work already invested -- checked across
+    every profile (see _protected_job_ids_all_profiles), since `jobs` is
+    shared across all of them."""
     cutoff = datetime.utcnow() - timedelta(days=days)
+    protected = _protected_job_ids_all_profiles()
     conn = db.connect_db()
-    rows = conn.execute(
-        "SELECT id, date_posted, created_at FROM jobs_full "
-        "WHERE cv_status IS NULL AND (notes IS NULL OR notes='')"
-    ).fetchall()
+    rows = conn.execute("SELECT id, date_posted, created_at FROM jobs_full").fetchall()
     stale_ids = []
     for row in rows:
+        if row["id"] in protected:
+            continue
         effective = _parse_job_date(row["date_posted"])
         if effective is None:
             try:
