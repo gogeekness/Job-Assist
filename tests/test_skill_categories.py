@@ -46,6 +46,7 @@ def test_category_with_three_items_shown_even_if_job_irrelevant(monkeypatch):
 def test_other_shown_only_when_job_asks_for_a_leftover_tag(monkeypatch):
     monkeypatch.setattr(gc, "skill_categories_config", lambda: [])
     monkeypatch.setattr(gc.cv_bank, "keyword_weights", lambda: {"llm": 3, "rag": 3})
+    monkeypatch.setattr(gc, "_active_lang", lambda: "en")
 
     bullets = _bullets(["llm", "rag"])
     not_asked = gc.build_skill_categories(bullets, jtext="We need a backend engineer.")
