@@ -196,12 +196,19 @@ def load_csv_bullets(csv_path: Path = None) -> List[dict]:
             importance = int(col(row, "Imp."))
         except ValueError:
             importance = 3
+        # a hand-written, first-person 1-2 sentence narrative version of
+        # this bullet -- optional; blank until the profile owner fills it
+        # in via the Bullet Editor. Used only by generate_cover_letter()
+        # to stitch a letter from real pre-written sentences instead of
+        # having the LLM paraphrase the bare bullet text from scratch.
+        story = _normalize(col(row, "Cover Letter Story"))
 
         bullets.append({
             "id": rid,
             "employer": _normalize(col(row, "Employer")),
             "position_title": _normalize(col(row, "Job Title")),
             "period": period,
+            "story": story,
             "location": _normalize(col(row, "Location")),
             "category": _normalize(col(row, "Category")),
             "importance": importance,

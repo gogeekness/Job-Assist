@@ -33,6 +33,34 @@ def _load_prompt(name: str) -> Template:
     return Template((profile_mod.prompts_dir() / f"{name}.txt").read_text(encoding="utf-8"))
 
 
+def _load_cover_letter_examples() -> str:
+    """Real past cover letters (profile_mod.cover_letter_examples_dir(), one
+    letter's body per .txt file) the candidate actually wrote -- fed into
+    generate_cover_letter()'s prompt as voice/style reference so a new
+    letter reads like something he'd actually write, not a generic
+    structural fill-in. Empty string for a profile with none."""
+    d = profile_mod.cover_letter_examples_dir()
+    if not d.is_dir():
+        return ""
+    letters = []
+    for p in sorted(d.glob("*.txt")):
+        text = p.read_text(encoding="utf-8").strip()
+        if text:
+            letters.append(text)
+    return "\n\n---\n\n".join(letters)
+
+
+def _load_identity_theme() -> str:
+    """See profile_mod.identity_theme_path()'s docstring -- a few sentences
+    of real, fixed self-description fed to the cover-letter prompt as
+    material for a job-matched opening claim. Empty string for a profile
+    without one."""
+    p = profile_mod.identity_theme_path()
+    if not p.exists():
+        return ""
+    return p.read_text(encoding="utf-8").strip()
+
+
 def _active_lang() -> str:
     """Which fixed-text locale (SECTION_LABELS/LANGUAGE_NAMES and the
     cover letter's fallback sentences) to use -- a property of the active profile, not a per-call
@@ -679,6 +707,20 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                                         used_phrases, summary_text, text, raw,
                                         b["id"], b.get("match_score", 0))
 
+        # Hand-written cover-letter voice for this position's selected
+        # bullets (cv_bank's "story" field, blank until the profile owner
+        # fills it in via the Bullet Editor) -- same selection as the CV
+        # itself, just carrying each bullet's narrative sentence alongside
+        # its CV text so generate_cover_letter() can stitch from these
+        # instead of paraphrasing the bare bullet text. Looked up by ID
+        # from detail_ids/pos["summary_bullet_id"] rather than tracked
+        # through _add_detail_bullet, since both the LLM-recommendation
+        # and algorithmic selection branches already converge on
+        # detail_ids by this point.
+        summary_bullet_for_story = bullets_by_id.get(pos["summary_bullet_id"])
+        summary_story = summary_bullet_for_story.get("story", "") if summary_bullet_for_story else ""
+        detail_stories = [bullets_by_id.get(bid, {}).get("story", "") for bid, _score in detail_ids]
+
         groups.append({
             "employer": latex_escape(pos["employer"]),
             "employer_raw": pos["employer"],
@@ -687,8 +729,10 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
             "location": latex_escape(pos.get("location", "")),
             "summary": latex_escape(summary_text),
             "summary_raw": summary_text,
+            "summary_story": summary_story,
             "bullets": detail_texts,
             "bullets_raw": detail_texts_raw,
+            "detail_stories": detail_stories,  # parallel to bullets_raw/detail_bullet_scores, "" where no story's been written yet
             "detail_bullet_scores": detail_ids,  # [(bullet_id, match_score), ...] -- for the fit-retry loop's weakest-bullet drop
             "relevance_rank": rank,
             "placement_source": "llm" if pos_placement is not None else "score_threshold",
@@ -921,6 +965,29 @@ _COVER_LETTER_OPENING = {
     "de": "ich schreibe Ihnen bezüglich der Position als {title}.",
 }
 
+# Swapped in for the prompt's $achievement_mode_note placeholder only when
+# at least one selected bullet has a hand-written "Cover Letter Story" (see
+# cv_bank.load_csv_bullets) -- tells the model these lines are not bare CV
+# bullets to paraphrase but already-written first-person sentences, so the
+# normal "don't copy word-for-word" instruction doesn't apply to them.
+# Empty string (no note at all) when no story text was found, which keeps
+# today's paraphrase-from-bullets behavior unchanged.
+_STORY_MODE_NOTE = {
+    "en": ("The lines below are not bare CV bullets -- they're short, first-person sentences "
+           "I already wrote myself. Stitch the strongest 3-5 of them into the letter with "
+           "natural transitions, but keep each one's own wording and claims close to as-written "
+           "rather than paraphrasing them into generic cover-letter language. This overrides any "
+           "later instruction to not copy CV wording or to paraphrase accomplishments -- that "
+           "instruction is about bare bullets, not about these already-written sentences."),
+    "de": ("Die folgenden Zeilen sind keine bloßen CV-Stichpunkte, sondern kurze, bereits von mir "
+           "selbst geschriebene Sätze in der Ich-Perspektive. Füge die 3-5 stärksten davon mit "
+           "natürlichen Übergängen in den Brief ein, aber halte dich bei Formulierung und Aussage "
+           "nah am Original, statt sie in generische Bewerbungssprache umzuformulieren. Das "
+           "überschreibt jede spätere Anweisung, CV-Formulierungen zu vermeiden oder Erfolge "
+           "umzuformulieren -- jene Anweisung betrifft bloße Stichpunkte, nicht diese bereits "
+           "ausformulierten Sätze."),
+}
+
 # A model asked for "the letter body only" still sometimes adds a subject
 # line, a greeting, a sign-off or an OPENING:/BODY: style label -- all of
 # which the template already supplies -- so clean_generated_letter strips
@@ -1058,14 +1125,34 @@ def generate_cover_letter(job: dict, groups: list, profile: dict, on_progress=No
     fallback = "\n\n".join(p for p in (fallback_opening, fallback_body, fallback_closing) if p)
 
     if profile_mod.llm_config()["llm_backend"] != "stub":
-        achievements = "\n".join(
-            ["- " + g["summary_raw"] for g in top] +
-            ["- " + b for g in top for b in g["bullets_raw"][:2]]
-        )
+        # Prefer hand-written stories over raw bullet text when they exist --
+        # pooled from a wider slice (top 4, not just top 2) since these are
+        # short sentences meant to be picked from, not paraphrased. Falls
+        # straight back to the original bullet-paraphrasing behavior once
+        # no selected bullet in this job's groups has a story yet.
+        story_pool = []
+        for g in by_relevance[:4]:
+            if g.get("summary_story"):
+                story_pool.append(g["summary_story"])
+            story_pool.extend(s for s in g.get("detail_stories", []) if s)
+
+        if story_pool:
+            achievements = "\n".join("- " + s for s in story_pool)
+            achievement_mode_note = _STORY_MODE_NOTE.get(lang, _STORY_MODE_NOTE["en"])
+        else:
+            achievements = "\n".join(
+                ["- " + g["summary_raw"] for g in top] +
+                ["- " + b for g in top for b in g["bullets_raw"][:2]]
+            )
+            achievement_mode_note = ""
+
         prompt = _load_prompt("cover_letter").safe_substitute(
             achievements=achievements, title=title, company=company,
             description=(job.get("description") or "")[:800],
             language=LANGUAGE_NAMES.get(lang, "English"),
+            examples=_load_cover_letter_examples(),
+            achievement_mode_note=achievement_mode_note,
+            identity_theme=_load_identity_theme(),
         )
 
         try:

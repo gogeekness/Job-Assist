@@ -139,6 +139,28 @@ def generated_cover_letter_dir() -> Path:
     d = active_profile_dir()
     return (d / "generated_cover_letters") if d else (BASE / "generated")
 
+def identity_theme_path() -> Path:
+    """A short, fixed statement of the candidate's real cross-cutting
+    professional identity (plain .txt, a few sentences) -- the throughline
+    that recurs across their real past cover letters (e.g. "I work every
+    layer of the stack, at any scale"), as opposed to any one job's
+    specific achievements. generate_cv.py's generate_cover_letter() gives
+    the model this as real, true material to draw an opening claim from
+    (tailored to what THIS job needs), never to copy verbatim. Optional:
+    a profile without one just gets an empty string, and the model falls
+    back to building its opening from the achievements alone."""
+    d = active_profile_dir()
+    return (d / "identity_theme.txt") if d else (BASE / "identity_theme.txt")
+
+def cover_letter_examples_dir() -> Path:
+    """Real past cover letters (plain .txt, one letter's body per file) the
+    candidate actually wrote, used as a voice/style reference for new
+    letters -- see generate_cv.py's generate_cover_letter(). Optional: a
+    profile without any just gets none, and generation falls back to its
+    structural prompt alone."""
+    d = active_profile_dir()
+    return (d / "cover_letter_examples") if d else (BASE / "cover_letter_examples")
+
 def domain_config_path() -> Path:
     """Profile-owned domain vocabulary: skill categories, match-scoring
     keyword weights, per-position bullet-count targets, pinned bullets --
