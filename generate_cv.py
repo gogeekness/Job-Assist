@@ -22,6 +22,7 @@ from pathlib import Path
 from string import Template
 
 import jinja2
+from langfuse import observe
 
 import cv_bank
 import db
@@ -636,6 +637,7 @@ def build_skill_categories(bullets: list) -> list:
     return categories
 
 
+@observe(name="_call_llm")
 def _call_llm(prompt: str, max_tokens: int = 200, on_progress=None) -> str:
     """Shared backend dispatch for llm_recommend_bullets/generate_intro/
     generate_cover_letter. Returns the raw (un-escaped) model text, or

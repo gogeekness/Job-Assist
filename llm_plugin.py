@@ -32,6 +32,8 @@ import re
 from pathlib import Path
 from string import Template
 
+from langfuse import observe
+
 import cv_bank
 
 BASE = Path(__file__).parent
@@ -94,6 +96,7 @@ def custom_chat_completion(messages: list, max_tokens: int, cfg: dict = None) ->
     return resp.json()
 
 
+@observe(name="rate_job")
 def rate_job(job: dict, cv_blocks: list) -> dict:
     """Rate a job against the candidate's CV blocks."""
     backend = current_backend()
