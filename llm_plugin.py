@@ -32,7 +32,7 @@ import re
 from pathlib import Path
 from string import Template
 
-from langfuse import observe
+from langfuse import get_client, observe
 
 import cv_bank
 
@@ -358,6 +358,7 @@ def _custom_rate(job: dict, cv_blocks: list) -> dict:
 
 # ── Ollama (local / OpenStack VM) ──────────────────────────────────────────────
 
+@observe(as_type="generation", name="ollama_generate")
 def _ollama_rate(job: dict, cv_blocks: list) -> dict:
     """
     Runs against any Ollama instance on your network, including an OpenStack VM.
@@ -375,14 +376,30 @@ def _ollama_rate(job: dict, cv_blocks: list) -> dict:
     cfg = profile_mod.llm_config()
     host  = cfg["ollama_host"]
     model = cfg["ollama_model"]
+    prompt = _build_prompt(job, cv_blocks)
 
     resp = req.post(
         f"{host}/api/generate",
-        json={"model": model, "prompt": _build_prompt(job, cv_blocks), "stream": False},
+        json={"model": model, "prompt": prompt, "stream": False},
         timeout=cfg["ollama_timeout"],
     )
     resp.raise_for_status()
-    result = _parse_json_response(resp.json().get("response","{}"))
+    raw = resp.json()
+    # The @observe span above only sees this function's own args/return --
+    # the real prompt and Ollama's own token counts (prompt_eval_count/
+    # eval_count) only exist in this raw response, so they're attached
+    # explicitly as a "generation" (model + usage), not left to the
+    # generic span to guess at from a small JSON blob.
+    get_client().update_current_generation(
+        model=model,
+        input=prompt,
+        output=raw.get("response"),
+        usage_details={
+            "input": raw.get("prompt_eval_count"),
+            "output": raw.get("eval_count"),
+        },
+    )
+    result = _parse_json_response(raw.get("response","{}"))
     result["backend"] = f"ollama/{model}"
     return result
 
