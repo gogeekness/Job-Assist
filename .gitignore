@@ -39,6 +39,34 @@ profile.local.json
 active-settings/
 backups/
 
+# SSH keys / host credentials - these should never enter git history
+*.pem
+*.pfx
+id_rsa
+id_rsa.pub
+id_ecdsa*
+known_hosts
+known_hosts.old
+authorized_keys
+passcode
+agent
+agent.info
+config
+gh_Job_Assist
+gh_Job_Assist.pub
+gh_tf
+gh_tf.pub
+dustoff
+dustoff.pub
+dustoff_lustre
+ed_lustre
+ed_lustre.pub
+lustre2.pub
+lustretest
+lustretest.pub
+peer-email
+peer-email.pub
+
 # profiles: real profiles hold personal data and stay local; only the
 # generic _skeleton (and its .gitkeep stubs) is tracked.
 .active_profile
