@@ -32,9 +32,14 @@ from urllib.parse import urlencode
 
 import feedparser
 import requests
+from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, redirect, render_template, request, url_for
 
 import db
+
+load_dotenv()  # picks up LANGFUSE_* (and any other) keys from .env --
+# nothing previously loaded .env for this process; LLM backend config
+# itself still comes from the active profile's own settings, not here.
 
 BASE         = Path(__file__).parent
 BOARDS_FILE  = BASE / "boards.txt"
