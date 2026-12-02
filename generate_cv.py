@@ -161,11 +161,13 @@ SECTION_LABELS = {
     "en": {"details": "Details:", "nationality": "Nationality:", "links": "Links:",
            "skills": "Skills:", "education": "Education:", "certificates": "Certificates:",
            "languages": "Languages:", "profile": "Profile", "experience": "Experience",
-           "earlier": "Earlier", "current_project": "Current Project"},
+           "earlier": "Earlier", "current_project": "Current Project",
+           "current_projects": "Current Projects"},
     "de": {"details": "Kontakt:", "nationality": "Staatsangehörigkeit:", "links": "Links:",
            "skills": "Kenntnisse:", "education": "Ausbildung:", "certificates": "Zertifikate:",
            "languages": "Sprachen:", "profile": "Profil", "experience": "Erfahrung",
-           "earlier": "Frühere Positionen", "current_project": "Aktuelles Projekt"},
+           "earlier": "Frühere Positionen", "current_project": "Aktuelles Projekt",
+           "current_projects": "Aktuelle Projekte"},
 }
 
 # A profile can pin a specific bullet into the CV whenever the job
@@ -1300,7 +1302,8 @@ def render_tex_single(job: dict, profile: dict, groups: list,
         certificates=[{"name": latex_escape(c["name"]), "id": latex_escape(c["id"]), "date": latex_escape(c["date"])}
                       for c in profile.get("certificates", [])],
         projects=[{"title": latex_escape(p["title"]), "period": latex_escape(p["period"]),
-                   "location": latex_escape(p["location"]), "summary": latex_escape(p["summary"])}
+                   "location": latex_escape(p["location"]), "summary": latex_escape(p["summary"]),
+                   "url": p.get("url", ""), "link_label": latex_escape(p.get("link_label", ""))}
                   for p in profile.get("projects", [])],
         skill_categories=skill_categories,
         full_groups=full_groups,

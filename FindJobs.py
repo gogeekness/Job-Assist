@@ -186,7 +186,7 @@ ISO_COUNTRY_CODES = {
 }
 
 # Common function words used to catch a posting written in a language
-# other than English/German (the LANGUAGE_HINTS below detect *requirement*
+# other than English (the LANGUAGE_HINTS below detect *requirement*
 # phrases like "fluent German", not what language the ad itself is in --
 # a fully Italian/Spanish/French ad matches none of those hints and fell
 # through as "unknown" instead of being recognized as non-English).
@@ -204,6 +204,39 @@ FOREIGN_STOPWORDS = {  # Italian/Spanish/French/Portuguese/Dutch/Polish, deliber
     "de","het","een","van","dat","voor","niet","zijn","onze","bedrijf","werk",
     "i","w","na","z","do","nie","jest","jestem","nasz","firma","praca",
 }
+# German gets its own set (checked separately from FOREIGN_STOPWORDS, not
+# merged into it): a German-majority posting should classify as "german",
+# not the generic "foreign" bucket that Germany-site filtering elsewhere
+# treats as "not relevant". Without this, a posting with no explicit
+# LANGUAGE_HINTS phrase (e.g. no "fluent German"/"C1"/"muttersprachlich")
+# had nothing to fall back on and could be decided by a single stray
+# English phrase elsewhere in the text (e.g. Arbeitnow's own boilerplate
+# "Find more English Speaking Jobs in Germany on Arbeitnow" CTA footer,
+# see ARBEITNOW_FOOTER_RE -- stripped now, but this is still the correct
+# general fallback for any source without that specific footer).
+GERMAN_STOPWORDS = {
+    "und","der","die","das","von","mit","für","auf","im","eine","ein","ist",
+    "sich","nicht","oder","wir","sie","zu","den","dem","des","als","auch",
+    "bei","sind","werden","wird","eines","einer","einem","einen","aber",
+    "diese","dieser","dieses","unser","unsere","sowie","durch","sein",
+    "haben","hat","kann","können","um","nach","über","zur","zum","ihre",
+    "ihr","vom","sowohl","sondern","erfahrung","kenntnisse",
+}
+
+# Arbeitnow appends this exact CTA sentence (country name varies) to roughly
+# half of its postings' descriptions regardless of what language the posting
+# is actually written in -- it advertises Arbeitnow's own "English Speaking
+# Jobs" category page, not a property of this specific job. Left in place,
+# its bare "english"/"english speaking" text alone satisfies LANGUAGE_HINTS'
+# english hints and silently overrides an otherwise all-German posting, so
+# it's stripped before language detection (and before storage, since it's
+# noise for a human reading the description too).
+ARBEITNOW_FOOTER_RE = re.compile(
+    r"\s*Find more .*? Jobs in .*? on Arbeitnow\.?\s*$", re.IGNORECASE
+)
+
+def strip_arbeitnow_footer(text):
+    return ARBEITNOW_FOOTER_RE.sub("", text or "").strip()
 
 LANGUAGE_HINTS = {
     "german": [
@@ -299,30 +332,36 @@ def strip_html(text):
 def detect_content_language(text):
     """Rough guess at the actual language the posting is written in
     (distinct from LANGUAGE_HINTS, which detects language *requirement*
-    phrases). Returns 'foreign', 'english', or None if too short/unclear
-    to judge. Not precise about *which* foreign language -- only whether
-    it's predominantly non-English, which is all the EU-country filter
-    needs."""
+    phrases). Returns 'foreign', 'german', 'english', or None if too
+    short/unclear to judge. Not precise about which *foreign* language --
+    only whether it's predominantly non-English/non-German, which is all
+    the EU-country filter needs."""
     words = re.findall(r"[a-zà-ÿ]+", text)
     if len(words) < 20:
         return None
     total = len(words)
     en_ratio = sum(1 for w in words if w in ENGLISH_STOPWORDS) / total
     foreign_ratio = sum(1 for w in words if w in FOREIGN_STOPWORDS) / total
-    if foreign_ratio > 0.08 and foreign_ratio > en_ratio * 1.5:
+    german_ratio = sum(1 for w in words if w in GERMAN_STOPWORDS) / total
+    if german_ratio > 0.08 and german_ratio > en_ratio * 1.5 and german_ratio >= foreign_ratio:
+        return "german"
+    if foreign_ratio > 0.08 and foreign_ratio > en_ratio * 1.5 and foreign_ratio > german_ratio:
         return "foreign"
-    if en_ratio > 0.05:
+    if en_ratio > 0.05 and en_ratio >= german_ratio:
         return "english"
     return None
 
 def detect_language(text):
     t = text.lower()
-    if detect_content_language(t) == "foreign":
+    content = detect_content_language(t)
+    if content == "foreign":
         return "foreign"
+    if content == "german":
+        return "german"
     for level in ("german", "partial_german", "english"):
         if any(h in t for h in LANGUAGE_HINTS[level]):
             return level
-    if detect_content_language(t) == "english":
+    if content == "english":
         return "english"
     return "unknown"
 
@@ -667,7 +706,7 @@ def _do_harvest_arbeitnow():
                 title    = j.get("title", "")
                 company  = j.get("company_name", "")
                 location = j.get("location", "")
-                desc     = strip_html(j.get("description", ""))
+                desc     = strip_arbeitnow_footer(strip_html(j.get("description", "")))
                 tags     = " ".join(j.get("tags", []))
                 combined = f"{title} {company} {location} {tags} {desc}"
                 city, country, rg = parse_location(location)
