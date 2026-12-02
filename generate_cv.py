@@ -34,6 +34,34 @@ def _load_prompt(name: str) -> Template:
     return Template((profile_mod.prompts_dir() / f"{name}.txt").read_text(encoding="utf-8"))
 
 
+def _load_cover_letter_examples() -> str:
+    """Real past cover letters (profile_mod.cover_letter_examples_dir(), one
+    letter's body per .txt file) the candidate actually wrote -- fed into
+    generate_cover_letter()'s prompt as voice/style reference so a new
+    letter reads like something he'd actually write, not a generic
+    structural fill-in. Empty string for a profile with none."""
+    d = profile_mod.cover_letter_examples_dir()
+    if not d.is_dir():
+        return ""
+    letters = []
+    for p in sorted(d.glob("*.txt")):
+        text = p.read_text(encoding="utf-8").strip()
+        if text:
+            letters.append(text)
+    return "\n\n---\n\n".join(letters)
+
+
+def _load_identity_theme() -> str:
+    """See profile_mod.identity_theme_path()'s docstring -- a few sentences
+    of real, fixed self-description fed to the cover-letter prompt as
+    material for a job-matched opening claim. Empty string for a profile
+    without one."""
+    p = profile_mod.identity_theme_path()
+    if not p.exists():
+        return ""
+    return p.read_text(encoding="utf-8").strip()
+
+
 def _active_lang() -> str:
     """Which fixed-text locale (SECTION_LABELS/LANGUAGE_NAMES and the
     cover letter's fallback sentences) to use -- a property of the active profile, not a per-call
@@ -133,11 +161,13 @@ SECTION_LABELS = {
     "en": {"details": "Details:", "nationality": "Nationality:", "links": "Links:",
            "skills": "Skills:", "education": "Education:", "certificates": "Certificates:",
            "languages": "Languages:", "profile": "Profile", "experience": "Experience",
-           "earlier": "Earlier", "current_project": "Current Project"},
+           "earlier": "Earlier", "current_project": "Current Project",
+           "current_projects": "Current Projects"},
     "de": {"details": "Kontakt:", "nationality": "Staatsangehörigkeit:", "links": "Links:",
            "skills": "Kenntnisse:", "education": "Ausbildung:", "certificates": "Zertifikate:",
            "languages": "Sprachen:", "profile": "Profil", "experience": "Erfahrung",
-           "earlier": "Frühere Positionen", "current_project": "Aktuelles Projekt"},
+           "earlier": "Frühere Positionen", "current_project": "Aktuelles Projekt",
+           "current_projects": "Aktuelle Projekte"},
 }
 
 # A profile can pin a specific bullet into the CV whenever the job
@@ -297,7 +327,7 @@ def _rank_bullets_with_fallback(bullets: list, jtext: str) -> list:
             b.get("category", ""), " ".join(b.get("skill_tags", [])),
             b.get("jd_keyword_notes", ""), cv_bank.bullet_text(b),
         ]).lower()
-        s = sum(kw_weights.get(kw, 3) for kw in kw_weights if kw in hay and kw in lower)
+        s = sum(kw_weights.get(kw, 3) for kw in kw_weights if cv_bank._kw_in_text(kw, hay) and cv_bank._kw_in_text(kw, lower))
         scored.append({**b, "match_score": s})
     scored.sort(key=lambda b: (
         -b["match_score"],
@@ -388,6 +418,100 @@ def llm_recommend_bullets(job: dict, timeline: list, on_progress=None):
         return None
 
 
+# generate_cv.txt asks the LLM not to pick two bullets that restate the same
+# headline fact -- a soft ask it doesn't reliably follow (esp. a smaller
+# local model on an already-long prompt), so this is the deterministic
+# backstop. Generic text similarity (cv_bank.SIMILARITY_THRESHOLD and
+# friends) is too noisy for this: every detail bullet shares SOME
+# vocabulary with its own position's summary line, so a blanket
+# similarity-to-summary threshold flags as many genuinely distinct
+# bullets as genuinely redundant ones (checked against the real bullet
+# bank). What the real duplicates had in common instead was a shared
+# RARE, concrete marker -- the same scale figure ("50+ servers" said
+# twice) or the same named tier ("Tier 3" said twice) -- which is a much
+# higher-precision signal than overall wording overlap.
+_NOTABLE_NUM_RE = re.compile(
+    r"\b(\d+)\+?\s*(?:[a-z]+\s+){0,4}?"
+    r"(server|system|case|problem|cluster|node|machine|escalation|endpoint|tape|vm|deployment)s?\b",
+    re.I,
+)
+_NOTABLE_TIER_RE = re.compile(r"\btier\s*\d+\b", re.I)
+
+_OVERLAP_STOPWORDS = frozenset(
+    "a an the and or of to for with on in at as by is are was were be been being "
+    "this that these those i we you he she it they my our your their his her its "
+    "so very really also just".split()
+)
+_OVERLAP_WORD_RE = re.compile(r"[a-z0-9+]+")
+
+
+def _notable_phrases(text: str) -> set:
+    """Rare, concrete 'headline fact' markers (a scale figure or a named
+    tier) found in one bullet's actual rendered text -- see the module
+    note above _NOTABLE_NUM_RE for why this, not generic similarity."""
+    low = (text or "").lower()
+    found = set()
+    for m in _NOTABLE_NUM_RE.finditer(low):
+        found.add(("num", m.group(1), m.group(2)))
+    for m in _NOTABLE_TIER_RE.finditer(low):
+        found.add(("tier", m.group(0).replace(" ", "")))
+    return found
+
+
+def _word_overlap(a: str, b: str) -> float:
+    """Jaccard similarity on significant words -- only used to break a
+    tie between two bullets that already share a _notable_phrases hit,
+    never as the dedup trigger itself (see the note above that function)."""
+    wa = {w for w in _OVERLAP_WORD_RE.findall((a or "").lower())
+          if w not in _OVERLAP_STOPWORDS and len(w) > 1}
+    wb = {w for w in _OVERLAP_WORD_RE.findall((b or "").lower())
+          if w not in _OVERLAP_STOPWORDS and len(w) > 1}
+    if not wa or not wb:
+        return 0.0
+    return len(wa & wb) / len(wa | wb)
+
+
+def _add_detail_bullet(detail_texts: list, detail_texts_raw: list, detail_ids: list,
+                        used_phrases: dict, summary_text: str,
+                        text: str, raw: str, bid: str, score) -> None:
+    """Appends (text, raw, (bid, score)) to the three parallel lists --
+    unless this candidate's _notable_phrases already belong to the
+    position's own summary line or to an already-kept detail bullet, in
+    which case it's a restatement of an already-shown fact and gets
+    merged instead of repeated:
+      - shared with the SUMMARY: the summary is always shown and never
+        dropped, so the candidate is simply skipped (the caller's loop
+        moves on to the next-ranked bullet, so the budget still fills
+        from a bullet that adds something new).
+      - shared with an already-kept DETAIL bullet: keep whichever of the
+        two overlaps LESS with the summary (see _word_overlap) -- the
+        more distinct, less-redundant pick -- replacing the kept one in
+        place if the new candidate wins, otherwise skipping the new one.
+    `used_phrases` is the caller's per-position tracking dict (keyed by
+    "_summary_" for the seeded summary entry, else by the detail bullet's
+    index in `detail_texts` at the time its phrases were recorded) --
+    callers must seed it with `{"_summary_": _notable_phrases(summary_text)}`
+    before the first call for a given position."""
+    phrases = _notable_phrases(raw)
+    if phrases:
+        if phrases & used_phrases.get("_summary_", set()):
+            return
+        for idx, existing_phrases in list(used_phrases.items()):
+            if idx == "_summary_" or not (phrases & existing_phrases):
+                continue
+            existing_raw = detail_texts_raw[idx]
+            if _word_overlap(raw, summary_text) < _word_overlap(existing_raw, summary_text):
+                detail_texts[idx] = text
+                detail_texts_raw[idx] = raw
+                detail_ids[idx] = (bid, score)
+                used_phrases[idx] = phrases
+            return
+    detail_texts.append(text)
+    detail_texts_raw.append(raw)
+    detail_ids.append((bid, score))
+    used_phrases[len(detail_texts) - 1] = phrases
+
+
 def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_droppable: bool = False,
                            llm_recommendation: dict = None, llm_placement: dict = None,
                            excluded_ids: set = None, bullets: list = None):
@@ -454,6 +578,7 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 bullets_by_id.get(pos["summary_bullet_id"])
             summary_text = cv_bank.bullet_text(summary_bullet) if summary_bullet else pos["summary_text"]
             detail_texts, detail_texts_raw, detail_ids = [], [], []
+            used_phrases = {"_summary_": _notable_phrases(summary_text)}
             for bid in rec.get("detail_bullet_ids", []):
                 # target["max"] is a hard ceiling, not just prompt guidance
                 # the LLM might overshoot -- stop taking picks once hit,
@@ -466,14 +591,14 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 raw = pick_variant_text(b, jtext)
                 text = latex_escape(raw)
                 if text:
-                    detail_texts.append(text)
-                    detail_texts_raw.append(raw)
                     # score_bullets() only returns a bullet that scores > 0 or
                     # is anchored -- a zero-score, non-anchored bullet (a
                     # valid LLM pick, just one with no keyword overlap) comes
                     # back as an empty list, not a 0.
                     _scored = cv_bank.score_bullets(jtext, [b])
-                    detail_ids.append((bid, _scored[0]["match_score"] if _scored else 0))
+                    score = _scored[0]["match_score"] if _scored else 0
+                    _add_detail_bullet(detail_texts, detail_texts_raw, detail_ids,
+                                        used_phrases, summary_text, text, raw, bid, score)
         else:
             if drop_droppable and target.get("droppable"):
                 continue
@@ -481,6 +606,7 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
             summary_text = pos["summary_text"]
             ranked_bullets = _rank_bullets_with_fallback(pos["bullets"], jtext)
             detail_texts, detail_texts_raw, detail_ids = [], [], []
+            used_phrases = {"_summary_": _notable_phrases(summary_text)}
             for b in ranked_bullets:
                 if b["id"] == pos["summary_bullet_id"] or b["id"] in excluded:
                     continue
@@ -489,16 +615,16 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 raw = pick_variant_text(b, jtext)
                 text = latex_escape(raw)
                 if text:
-                    detail_texts.append(text)
-                    detail_texts_raw.append(raw)
-                    detail_ids.append((b["id"], b.get("match_score", 0)))
+                    _add_detail_bullet(detail_texts, detail_texts_raw, detail_ids,
+                                        used_phrases, summary_text, text, raw,
+                                        b["id"], b.get("match_score", 0))
 
         this_pos_key = position_key(pos["employer"], pos["position_title"])
         jtext_lower = (jtext or "").lower()
         for pin in bullet_pins:
             if pin.get("position_key") != this_pos_key:
                 continue
-            if not any(kw in jtext_lower for kw in pin.get("trigger_keywords", [])):
+            if not any(cv_bank._kw_in_text(kw, jtext_lower) for kw in pin.get("trigger_keywords", [])):
                 continue
             bid = pin.get("bullet_id")
             pinned = bullets_by_id.get(bid)
@@ -548,6 +674,20 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 and pos_score >= target.get("earlier_threshold", EARLIER_SCORE_THRESHOLD)):
             is_earlier = False
 
+        # Same safety net, opposite direction: a "situational"/"minor"
+        # position is the profile owner's own calibration that it should
+        # stay brief by default and only earn a full entry when THIS job
+        # actually calls for its specialty (e.g. Abacus/HPC should only
+        # go full for an HPC/cluster-heavy posting). The LLM's placement
+        # call doesn't reliably hold that line either -- it can place one
+        # "full" on a job with no real keyword evidence for the
+        # specialty at all. Mirror the anchor/core guard above rather
+        # than trusting "full" unconditionally.
+        if (not is_earlier and pos_placement == "full" and mode != "llm"
+                and target.get("priority_tier") in ("situational", "minor")
+                and pos_score < target.get("earlier_threshold", EARLIER_SCORE_THRESHOLD)):
+            is_earlier = True
+
         final_earlier = chron_idx >= EARLIER_PROTECTED_RECENT_COUNT and is_earlier
 
         # Safety net: the LLM sometimes places a position "full" but still
@@ -566,9 +706,23 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
                 raw = pick_variant_text(b, jtext)
                 text = latex_escape(raw)
                 if text:
-                    detail_texts.append(text)
-                    detail_texts_raw.append(raw)
-                    detail_ids.append((b["id"], b.get("match_score", 0)))
+                    _add_detail_bullet(detail_texts, detail_texts_raw, detail_ids,
+                                        used_phrases, summary_text, text, raw,
+                                        b["id"], b.get("match_score", 0))
+
+        # Hand-written cover-letter voice for this position's selected
+        # bullets (cv_bank's "story" field, blank until the profile owner
+        # fills it in via the Bullet Editor) -- same selection as the CV
+        # itself, just carrying each bullet's narrative sentence alongside
+        # its CV text so generate_cover_letter() can stitch from these
+        # instead of paraphrasing the bare bullet text. Looked up by ID
+        # from detail_ids/pos["summary_bullet_id"] rather than tracked
+        # through _add_detail_bullet, since both the LLM-recommendation
+        # and algorithmic selection branches already converge on
+        # detail_ids by this point.
+        summary_bullet_for_story = bullets_by_id.get(pos["summary_bullet_id"])
+        summary_story = summary_bullet_for_story.get("story", "") if summary_bullet_for_story else ""
+        detail_stories = [bullets_by_id.get(bid, {}).get("story", "") for bid, _score in detail_ids]
 
         groups.append({
             "employer": latex_escape(pos["employer"]),
@@ -578,8 +732,10 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
             "location": latex_escape(pos.get("location", "")),
             "summary": latex_escape(summary_text),
             "summary_raw": summary_text,
+            "summary_story": summary_story,
             "bullets": detail_texts,
             "bullets_raw": detail_texts_raw,
+            "detail_stories": detail_stories,  # parallel to bullets_raw/detail_bullet_scores, "" where no story's been written yet
             "detail_bullet_scores": detail_ids,  # [(bullet_id, match_score), ...] -- for the fit-retry loop's weakest-bullet drop
             "relevance_rank": rank,
             "placement_source": "llm" if pos_placement is not None else "score_threshold",
@@ -613,10 +769,13 @@ def _skill_redundant_with_label(skill: str, label: str) -> bool:
     return skill.lower() in label_words
 
 
-def build_skill_categories(bullets: list) -> list:
+def build_skill_categories(bullets: list, jtext: str = "") -> list:
     matched_tags = set()
     for b in bullets:
         matched_tags.update(t.lower() for t in b.get("skill_tags", []))
+
+    jtext_lower = (jtext or "").lower()
+    kw_weights = cv_bank.keyword_weights()
 
     categories = []
     used = set()
@@ -624,16 +783,59 @@ def build_skill_categories(bullets: list) -> list:
         matched = [kw for kw in keywords if kw in matched_tags]
         used.update(matched)  # accounted for even if dropped below as redundant -- must not leak into "Other"
         items = [kw for kw in matched if not _skill_redundant_with_label(kw, label)]
-        if items:
-            categories.append({"label": latex_escape(label), "skills": [latex_escape(_display_skill_name(i)) for i in items]})
+        if not items:
+            continue
+        # a category earns its place either by being genuinely well
+        # stocked (3+ real items) or, if thin, by this job actually
+        # asking for it -- a thin, job-irrelevant category reads as
+        # filler and is dropped rather than shown half-empty
+        job_relevant = any(cv_bank._kw_in_text(kw, jtext_lower) for kw in keywords)
+        if len(items) < 3 and not job_relevant:
+            continue
+        # two keyword spellings (e.g. "tcp/ip" and "tcp ip") can share
+        # one display name -- show it once, not once per spelling
+        seen_display = set()
+        display_items = []
+        for i in items:
+            name = _display_skill_name(i)
+            if name.lower() not in seen_display:
+                seen_display.add(name.lower())
+                display_items.append(name)
+        prominence = max((kw_weights.get(i, 0) for i in items), default=0)
+        categories.append({
+            "label": latex_escape(label),
+            "skills": [latex_escape(n) for n in display_items],
+            "_job_relevant": job_relevant,
+            "_prominence": prominence,
+        })
+
+    # order by what this job actually needs first, then by how strong/
+    # prominent that skill is for the candidate (domain.json's own
+    # keyword_weights calibration) -- not domain.json's fixed declaration
+    # order
+    categories.sort(key=lambda c: (not c["_job_relevant"], -c["_prominence"]))
+    for c in categories:
+        del c["_job_relevant"]
+        del c["_prominence"]
+
     # only show leftover tags that are real recognized tech keywords --
     # the CSV's "Core Skill Tags" column also carries internal
     # classification words (e.g. "ownership", "proxies") never meant to
-    # be printed as if they were skills
-    leftover = sorted((matched_tags - used) & set(cv_bank.keyword_weights()))
+    # be printed as if they were skills -- and only when THIS job's
+    # description actually asks for one of them; otherwise "Other" is
+    # unrequested filler
+    leftover = sorted((matched_tags - used) & set(kw_weights))
+    leftover = [kw for kw in leftover if cv_bank._kw_in_text(kw, jtext_lower)]
     if leftover:
         other_label = "Sonstiges" if _active_lang() == "de" else "Other"
-        categories.append({"label": other_label, "skills": [latex_escape(_display_skill_name(i)) for i in leftover[:8]]})
+        seen_display = set()
+        display_items = []
+        for i in leftover:
+            name = _display_skill_name(i)
+            if name.lower() not in seen_display:
+                seen_display.add(name.lower())
+                display_items.append(name)
+        categories.append({"label": other_label, "skills": [latex_escape(n) for n in display_items[:8]]})
     return categories
 
 
@@ -765,6 +967,29 @@ _DEFAULT_THANKS = {
 _COVER_LETTER_OPENING = {
     "en": "I'm writing about the {title} opening.",
     "de": "ich schreibe Ihnen bezüglich der Position als {title}.",
+}
+
+# Swapped in for the prompt's $achievement_mode_note placeholder only when
+# at least one selected bullet has a hand-written "Cover Letter Story" (see
+# cv_bank.load_csv_bullets) -- tells the model these lines are not bare CV
+# bullets to paraphrase but already-written first-person sentences, so the
+# normal "don't copy word-for-word" instruction doesn't apply to them.
+# Empty string (no note at all) when no story text was found, which keeps
+# today's paraphrase-from-bullets behavior unchanged.
+_STORY_MODE_NOTE = {
+    "en": ("The lines below are not bare CV bullets -- they're short, first-person sentences "
+           "I already wrote myself. Stitch the strongest 3-5 of them into the letter with "
+           "natural transitions, but keep each one's own wording and claims close to as-written "
+           "rather than paraphrasing them into generic cover-letter language. This overrides any "
+           "later instruction to not copy CV wording or to paraphrase accomplishments -- that "
+           "instruction is about bare bullets, not about these already-written sentences."),
+    "de": ("Die folgenden Zeilen sind keine bloßen CV-Stichpunkte, sondern kurze, bereits von mir "
+           "selbst geschriebene Sätze in der Ich-Perspektive. Füge die 3-5 stärksten davon mit "
+           "natürlichen Übergängen in den Brief ein, aber halte dich bei Formulierung und Aussage "
+           "nah am Original, statt sie in generische Bewerbungssprache umzuformulieren. Das "
+           "überschreibt jede spätere Anweisung, CV-Formulierungen zu vermeiden oder Erfolge "
+           "umzuformulieren -- jene Anweisung betrifft bloße Stichpunkte, nicht diese bereits "
+           "ausformulierten Sätze."),
 }
 
 # A model asked for "the letter body only" still sometimes adds a subject
@@ -904,14 +1129,34 @@ def generate_cover_letter(job: dict, groups: list, profile: dict, on_progress=No
     fallback = "\n\n".join(p for p in (fallback_opening, fallback_body, fallback_closing) if p)
 
     if profile_mod.llm_config()["llm_backend"] != "stub":
-        achievements = "\n".join(
-            ["- " + g["summary_raw"] for g in top] +
-            ["- " + b for g in top for b in g["bullets_raw"][:2]]
-        )
+        # Prefer hand-written stories over raw bullet text when they exist --
+        # pooled from a wider slice (top 4, not just top 2) since these are
+        # short sentences meant to be picked from, not paraphrased. Falls
+        # straight back to the original bullet-paraphrasing behavior once
+        # no selected bullet in this job's groups has a story yet.
+        story_pool = []
+        for g in by_relevance[:4]:
+            if g.get("summary_story"):
+                story_pool.append(g["summary_story"])
+            story_pool.extend(s for s in g.get("detail_stories", []) if s)
+
+        if story_pool:
+            achievements = "\n".join("- " + s for s in story_pool)
+            achievement_mode_note = _STORY_MODE_NOTE.get(lang, _STORY_MODE_NOTE["en"])
+        else:
+            achievements = "\n".join(
+                ["- " + g["summary_raw"] for g in top] +
+                ["- " + b for g in top for b in g["bullets_raw"][:2]]
+            )
+            achievement_mode_note = ""
+
         prompt = _load_prompt("cover_letter").safe_substitute(
             achievements=achievements, title=title, company=company,
             description=(job.get("description") or "")[:800],
             language=LANGUAGE_NAMES.get(lang, "English"),
+            examples=_load_cover_letter_examples(),
+            achievement_mode_note=achievement_mode_note,
+            identity_theme=_load_identity_theme(),
         )
 
         try:
@@ -1057,7 +1302,8 @@ def render_tex_single(job: dict, profile: dict, groups: list,
         certificates=[{"name": latex_escape(c["name"]), "id": latex_escape(c["id"]), "date": latex_escape(c["date"])}
                       for c in profile.get("certificates", [])],
         projects=[{"title": latex_escape(p["title"]), "period": latex_escape(p["period"]),
-                   "location": latex_escape(p["location"]), "summary": latex_escape(p["summary"])}
+                   "location": latex_escape(p["location"]), "summary": latex_escape(p["summary"]),
+                   "url": p.get("url", ""), "link_label": latex_escape(p.get("link_label", ""))}
                   for p in profile.get("projects", [])],
         skill_categories=skill_categories,
         full_groups=full_groups,
@@ -1183,8 +1429,13 @@ def generate_for_job(job_id: int, on_progress=None) -> dict:
     jtext = job_text(job)
     bullets = cv_bank.build_bullet_store()
 
+    # Unlike the Experience section's top-24 detail bullets, the Skills
+    # line uses the full positively-scoring pool -- it's cheaper to trim
+    # an over-full skills line by hand than to notice a skill silently
+    # missing, and capping to 24 here let near-duplicate bullets crowd
+    # out tags that only appeared on one or two lower-ranked bullets.
     all_bullets_for_skills = cv_bank.dedupe_by_similarity_group(cv_bank.score_bullets(jtext, bullets))
-    skill_categories = build_skill_categories(all_bullets_for_skills[:24])
+    skill_categories = build_skill_categories(all_bullets_for_skills, jtext)
 
     dir_name = f"{slugify(job.get('company'))}_{slugify(job.get('title'))}_{job_id}"
     cv_outdir = profile_mod.generated_cv_dir() / dir_name

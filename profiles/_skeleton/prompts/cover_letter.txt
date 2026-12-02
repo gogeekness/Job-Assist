@@ -1,10 +1,24 @@
 Write the body of a cover letter for the job below, as plain paragraphs separated by one blank line.
 Do NOT include a greeting ("Dear ...") or a sign-off ("Best regards", a name) -- the letter template
 already adds both. No headings, labels or bullet points, and nothing before or after the paragraphs.
+
+Here are real cover letters the candidate has actually written themselves in the past -- for voice and
+tone only, not facts (their company names, job titles, and achievements belong to those applications,
+not this one). Match how they actually write: direct, plain, concrete sentences, not polished marketing
+prose. Don't borrow their specific phrasing or sentence openers verbatim, but write at the same register
+-- someone reading both letters back to back should recognize the same person wrote them.
+$examples
+
 Write everything in $language, in this order:
 
-FIRST PARAGRAPH (introduction, about 3 sentences, first person): introduce the candidate, state their
-interest in this position and name the job title ($title) once, and say why the role fits their career.
+FIRST PARAGRAPH (introduction, 2-3 sentences): Do NOT start with "I am" or any variant of "I am
+applying/writing/excited to apply" -- that is the single most generic cover-letter opener there is.
+Instead, open with a confident claim: identify the 2-3 things this job description most needs, and state
+in one sentence that the candidate's career has given them exactly that range -- drawn from the real
+material below, tailored to this job, never copied unchanged:
+$identity_theme
+Then, in a second sentence, connect that claim to this specific opportunity in a polished, professional way
+-- not a casual transition like "that's why I'm applying" -- and name the job title ($title) once.
 
 MIDDLE PARAGRAPHS (body, one or two short paragraphs): the pitch that the candidate is the right person
 for this job. Use ONLY the real facts below -- weave in 2-3 concrete achievements tied to what this job
@@ -15,6 +29,7 @@ thoughtful question related to the employer's needs that invites a reply, and fi
 for their time, worded to fit the tone of this particular letter (not a stock phrase).
 
 Real facts to draw from (factual only, never invent anything beyond this):
+$achievement_mode_note
 $achievements
 
 Job: $title at $company

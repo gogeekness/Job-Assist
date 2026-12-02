@@ -20,6 +20,7 @@ import os
 import profile
 import re
 import shutil
+import sqlite3
 import sys
 import threading
 import uuid
@@ -185,7 +186,7 @@ ISO_COUNTRY_CODES = {
 }
 
 # Common function words used to catch a posting written in a language
-# other than English/German (the LANGUAGE_HINTS below detect *requirement*
+# other than English (the LANGUAGE_HINTS below detect *requirement*
 # phrases like "fluent German", not what language the ad itself is in --
 # a fully Italian/Spanish/French ad matches none of those hints and fell
 # through as "unknown" instead of being recognized as non-English).
@@ -203,6 +204,39 @@ FOREIGN_STOPWORDS = {  # Italian/Spanish/French/Portuguese/Dutch/Polish, deliber
     "de","het","een","van","dat","voor","niet","zijn","onze","bedrijf","werk",
     "i","w","na","z","do","nie","jest","jestem","nasz","firma","praca",
 }
+# German gets its own set (checked separately from FOREIGN_STOPWORDS, not
+# merged into it): a German-majority posting should classify as "german",
+# not the generic "foreign" bucket that Germany-site filtering elsewhere
+# treats as "not relevant". Without this, a posting with no explicit
+# LANGUAGE_HINTS phrase (e.g. no "fluent German"/"C1"/"muttersprachlich")
+# had nothing to fall back on and could be decided by a single stray
+# English phrase elsewhere in the text (e.g. Arbeitnow's own boilerplate
+# "Find more English Speaking Jobs in Germany on Arbeitnow" CTA footer,
+# see ARBEITNOW_FOOTER_RE -- stripped now, but this is still the correct
+# general fallback for any source without that specific footer).
+GERMAN_STOPWORDS = {
+    "und","der","die","das","von","mit","für","auf","im","eine","ein","ist",
+    "sich","nicht","oder","wir","sie","zu","den","dem","des","als","auch",
+    "bei","sind","werden","wird","eines","einer","einem","einen","aber",
+    "diese","dieser","dieses","unser","unsere","sowie","durch","sein",
+    "haben","hat","kann","können","um","nach","über","zur","zum","ihre",
+    "ihr","vom","sowohl","sondern","erfahrung","kenntnisse",
+}
+
+# Arbeitnow appends this exact CTA sentence (country name varies) to roughly
+# half of its postings' descriptions regardless of what language the posting
+# is actually written in -- it advertises Arbeitnow's own "English Speaking
+# Jobs" category page, not a property of this specific job. Left in place,
+# its bare "english"/"english speaking" text alone satisfies LANGUAGE_HINTS'
+# english hints and silently overrides an otherwise all-German posting, so
+# it's stripped before language detection (and before storage, since it's
+# noise for a human reading the description too).
+ARBEITNOW_FOOTER_RE = re.compile(
+    r"\s*Find more .*? Jobs in .*? on Arbeitnow\.?\s*$", re.IGNORECASE
+)
+
+def strip_arbeitnow_footer(text):
+    return ARBEITNOW_FOOTER_RE.sub("", text or "").strip()
 
 LANGUAGE_HINTS = {
     "german": [
@@ -298,30 +332,36 @@ def strip_html(text):
 def detect_content_language(text):
     """Rough guess at the actual language the posting is written in
     (distinct from LANGUAGE_HINTS, which detects language *requirement*
-    phrases). Returns 'foreign', 'english', or None if too short/unclear
-    to judge. Not precise about *which* foreign language -- only whether
-    it's predominantly non-English, which is all the EU-country filter
-    needs."""
+    phrases). Returns 'foreign', 'german', 'english', or None if too
+    short/unclear to judge. Not precise about which *foreign* language --
+    only whether it's predominantly non-English/non-German, which is all
+    the EU-country filter needs."""
     words = re.findall(r"[a-zà-ÿ]+", text)
     if len(words) < 20:
         return None
     total = len(words)
     en_ratio = sum(1 for w in words if w in ENGLISH_STOPWORDS) / total
     foreign_ratio = sum(1 for w in words if w in FOREIGN_STOPWORDS) / total
-    if foreign_ratio > 0.08 and foreign_ratio > en_ratio * 1.5:
+    german_ratio = sum(1 for w in words if w in GERMAN_STOPWORDS) / total
+    if german_ratio > 0.08 and german_ratio > en_ratio * 1.5 and german_ratio >= foreign_ratio:
+        return "german"
+    if foreign_ratio > 0.08 and foreign_ratio > en_ratio * 1.5 and foreign_ratio > german_ratio:
         return "foreign"
-    if en_ratio > 0.05:
+    if en_ratio > 0.05 and en_ratio >= german_ratio:
         return "english"
     return None
 
 def detect_language(text):
     t = text.lower()
-    if detect_content_language(t) == "foreign":
+    content = detect_content_language(t)
+    if content == "foreign":
         return "foreign"
+    if content == "german":
+        return "german"
     for level in ("german", "partial_german", "english"):
         if any(h in t for h in LANGUAGE_HINTS[level]):
             return level
-    if detect_content_language(t) == "english":
+    if content == "english":
         return "english"
     return "unknown"
 
@@ -451,21 +491,51 @@ def _parse_job_date(value: str):
     except (TypeError, ValueError):
         return None
 
+def _protected_job_ids_all_profiles() -> set:
+    """Job IDs with a generated/approved CV or saved notes in ANY profile,
+    not just whichever one is currently active. `jobs` is one table shared
+    by every profile, but cv_status/notes live in each profile's own,
+    separate job_state.db -- checking only the active profile's view (as
+    this used to) means a job with real, kept work under profile A looks
+    perfectly safe to hard-delete from the shared table while profile B
+    happens to be active, since B never generated a CV for it. That's a
+    real data-loss bug, not a hypothetical one: it's how several of
+    Richard's own past English CVs lost their underlying job postings
+    while a German profile was active."""
+    protected = set()
+    for pid in profile.list_profiles():
+        state_path = profile.PROFILES_DIR / pid / "job_state.db"
+        if not state_path.exists():
+            continue
+        pconn = sqlite3.connect(str(state_path))
+        try:
+            rows = pconn.execute(
+                "SELECT job_id FROM job_state WHERE cv_status IS NOT NULL "
+                "OR (notes IS NOT NULL AND notes != '')"
+            ).fetchall()
+        finally:
+            pconn.close()
+        protected.update(r[0] for r in rows)
+    return protected
+
+
 def cleanup_old_jobs(days: int) -> int:
     """Delete postings older than `days` -- prefers the actual posting
     date (date_posted) when it's present and parseable, falling back to
     created_at (when we scraped it) otherwise, since date_posted is
     entirely missing for Greenhouse, our largest source. Jobs with a
     generated/approved CV or saved notes are kept regardless of age, so
-    cleanup can't silently discard work already invested."""
+    cleanup can't silently discard work already invested -- checked across
+    every profile (see _protected_job_ids_all_profiles), since `jobs` is
+    shared across all of them."""
     cutoff = datetime.utcnow() - timedelta(days=days)
+    protected = _protected_job_ids_all_profiles()
     conn = db.connect_db()
-    rows = conn.execute(
-        "SELECT id, date_posted, created_at FROM jobs_full "
-        "WHERE cv_status IS NULL AND (notes IS NULL OR notes='')"
-    ).fetchall()
+    rows = conn.execute("SELECT id, date_posted, created_at FROM jobs_full").fetchall()
     stale_ids = []
     for row in rows:
+        if row["id"] in protected:
+            continue
         effective = _parse_job_date(row["date_posted"])
         if effective is None:
             try:
@@ -636,7 +706,7 @@ def _do_harvest_arbeitnow():
                 title    = j.get("title", "")
                 company  = j.get("company_name", "")
                 location = j.get("location", "")
-                desc     = strip_html(j.get("description", ""))
+                desc     = strip_arbeitnow_footer(strip_html(j.get("description", "")))
                 tags     = " ".join(j.get("tags", []))
                 combined = f"{title} {company} {location} {tags} {desc}"
                 city, country, rg = parse_location(location)
@@ -2193,6 +2263,33 @@ def reset_template():
     if default_path.exists():
         write_path.write_text(default_path.read_text(encoding="utf-8"), encoding="utf-8")
     return redirect(url_for("template_editor", which=kind, saved=1))
+
+@app.route("/domain_editor", methods=["GET", "POST"])
+def domain_editor():
+    """Raw JSON editor for the active profile's domain.json (skill
+    categories, keyword weights, bullet targets -- see domain_config_path()
+    in profile.py). Validates with json.loads() before writing, so a typo
+    can't silently replace the whole file with profile.load_domain_config()'s
+    empty-dict fallback -- the bad text is kept on screen with the parser's
+    own error instead of being saved."""
+    if not profile.active_profile_dir():
+        return redirect(url_for("index"))
+    path = profile.domain_config_path()
+
+    if request.method == "POST":
+        raw = request.form.get("domain_content", "")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as e:
+            return render_template("domain_editor.html", domain_content=raw,
+                                    error=f"Line {e.lineno}, column {e.colno}: {e.msg}",
+                                    saved=None)
+        path.write_text(json.dumps(parsed, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return redirect(url_for("domain_editor", saved=1))
+
+    content = path.read_text(encoding="utf-8") if path.exists() else ""
+    return render_template("domain_editor.html", domain_content=content,
+                            error=None, saved=request.args.get("saved"))
 
 @app.route("/system_prompts/reset/<name>", methods=["POST"])
 def reset_system_prompt(name):

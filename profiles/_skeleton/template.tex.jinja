@@ -34,6 +34,34 @@
 % \jobgappageB (or vice versa) for whichever Experience entries actually
 % land on that CV's page 2 -- the template can't know that in advance
 % since it depends on how much content a given job pulls in.
+%
+% Hand-tuning a generated .tex to hit 2 pages with no split entry and a
+% well-filled (not mostly-blank) page 2 -- try these IN ORDER, stop as
+% soon as the goal is met:
+%   1. Reposition "Current Project": it can sit either right after
+%      Skills (its default spot) or right before Education -- cut/paste
+%      the whole block (section heading + paragraph + its \vspace) to
+%      whichever spot keeps an Experience entry from splitting across
+%      the page break and better balances the two pages' content.
+%   2. Give page 1 and page 2 their OWN spacing instead of one value for
+%      both: swap the page-2 Experience vspaces from \jobgappageA to
+%      \jobgappageB and set \jobgappageB smaller/larger than \jobgappageA
+%      as needed; do the same by hand for whichever \introspace/
+%      \outrospace instance actually falls on page 2 (use a literal
+%      \vspace{Npt} there instead of the shared length if the two pages
+%      need different values) and for the Earlier list's itemsep/topsep.
+%   3. Only if 1-2 still don't reach 2 pages with no split: pull
+%      individual \vspace values further toward 0pt -- this is a last
+%      resort, not the first move, since it's what makes a page look
+%      cramped.
+%   4. Only if 1-3 still fail: drop the certificate rows' \large down to
+%      \normalsize (search this file for "\large" inside the
+%      certificates tabular).
+% Skills-category content (which categories show, their item order) is
+% generated, not hand-tuned -- see build_skill_categories() in
+% generate_cv.py: a category needs 3+ real items or the job description
+% asking for it to appear at all, and categories are ordered by job
+% relevance then by the candidate's own skill-weight calibration.
 \newlength{\introspace}
 \setlength{\introspace}{9pt}    % header area: Profile + Skills
 \newlength{\jobgappageA}

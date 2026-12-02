@@ -146,6 +146,12 @@ KEYWORDS_WEIGHTED = {
     "ci/cd": 4,
 }
 
+def _kw_in_text(kw: str, text: str) -> bool:
+    """Whole-word/phrase match -- a bare substring check lets a short
+    keyword like "rag" false-hit inside an unrelated word (e.g. "RAG"
+    matching inside "leveraging")."""
+    return re.search(r"\b" + re.escape(kw) + r"\b", text) is not None
+
 def now_iso():
     return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
 
@@ -211,7 +217,7 @@ def extract_keywords(text: str) -> str:
     lower = text.lower()
     found = []
     for kw in KEYWORDS_WEIGHTED:
-        if kw in lower:
+        if _kw_in_text(kw, lower):
             found.append(kw)
     return " ".join(found)
 
@@ -490,7 +496,7 @@ def score_blocks(job_text: str, blocks: List[Dict]) -> List[Dict]:
         score = 0
         for kw in block.get("keywords", []):
             kw_l = kw.lower()
-            if kw_l in lower:
+            if _kw_in_text(kw_l, lower):
                 score += KEYWORDS_WEIGHTED.get(kw_l, 3)
         if score > 0:
             scored.append({
