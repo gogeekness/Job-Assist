@@ -34,6 +34,7 @@ import feedparser
 import requests
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, redirect, render_template, request, url_for
+from langfuse import propagate_attributes
 
 import db
 
@@ -1400,21 +1401,24 @@ def _do_rate_bulk():
             "SELECT * FROM jobs_full WHERE llm_score IS NULL AND region_group != 'other' "
             "ORDER BY created_at DESC LIMIT ?", (_RATE_BULK_CAP * 3,)
         ).fetchall()
-        for row in rows:
-            if count >= _RATE_BULK_CAP:
-                break
-            job = dict(row)
-            if not is_it_relevant(job):
-                continue
-            try:
-                result = _rate_one_job(job, candidates)
-            except Exception as e:
-                error = str(e)
-                continue
-            db.set_job_state(conn, job["id"], llm_score=result.get("score"),
-                              llm_notes=json.dumps(result, ensure_ascii=False))
-            conn.commit()
-            count += 1
+        # Same run id the harvest_log row above uses -- so this run's traces
+        # group in Langfuse under the same identity the app already logs it under.
+        with propagate_attributes(session_id=f"{source}-{lid}", trace_name=source):
+            for row in rows:
+                if count >= _RATE_BULK_CAP:
+                    break
+                job = dict(row)
+                if not is_it_relevant(job):
+                    continue
+                try:
+                    result = _rate_one_job(job, candidates)
+                except Exception as e:
+                    error = str(e)
+                    continue
+                db.set_job_state(conn, job["id"], llm_score=result.get("score"),
+                                  llm_notes=json.dumps(result, ensure_ascii=False))
+                conn.commit()
+                count += 1
     except Exception as e:
         error = str(e)
     _log_finish(conn, lid, count, error)
@@ -1439,24 +1443,27 @@ def _do_rate_selected(job_ids):
     try:
         import cv_bank
         candidates = cv_bank.recent_bullets()  # computed once, reused for every job this run
-        for jid in job_ids:
-            row = conn.execute("SELECT * FROM jobs_full WHERE id=?", (jid,)).fetchone()
-            if not row:
-                continue
-            job = dict(row)
-            if job.get("llm_score") is not None:
-                continue  # already rated -- selecting it again shouldn't cost another LLM call
-            if not is_it_relevant(job):
-                continue
-            try:
-                result = _rate_one_job(job, candidates)
-            except Exception as e:
-                error = str(e)
-                continue
-            db.set_job_state(conn, job["id"], llm_score=result.get("score"),
-                              llm_notes=json.dumps(result, ensure_ascii=False))
-            conn.commit()
-            count += 1
+        # Same run id the harvest_log row above uses -- so this run's traces
+        # group in Langfuse under the same identity the app already logs it under.
+        with propagate_attributes(session_id=f"{source}-{lid}", trace_name=source):
+            for jid in job_ids:
+                row = conn.execute("SELECT * FROM jobs_full WHERE id=?", (jid,)).fetchone()
+                if not row:
+                    continue
+                job = dict(row)
+                if job.get("llm_score") is not None:
+                    continue  # already rated -- selecting it again shouldn't cost another LLM call
+                if not is_it_relevant(job):
+                    continue
+                try:
+                    result = _rate_one_job(job, candidates)
+                except Exception as e:
+                    error = str(e)
+                    continue
+                db.set_job_state(conn, job["id"], llm_score=result.get("score"),
+                                  llm_notes=json.dumps(result, ensure_ascii=False))
+                conn.commit()
+                count += 1
     except Exception as e:
         error = str(e)
     _log_finish(conn, lid, count, error)
@@ -1508,13 +1515,17 @@ def delete_selected():
     conn.close()
     return jsonify({"deleted": deleted})
 
-def _do_generate_cv(job_id):
+def _do_generate_cv(job_id, session_id=None):
+    # session_id lets a batch caller (_do_generate_selected) group every
+    # job's traces under one session; standalone (the single-job route)
+    # falls back to its own per-job source as the session id.
     source = f"generate_cv_{job_id}"
     _set_status(source, "running")
     import generate_cv
     on_progress = lambda n: _set_status(source, "running", count=n)
     try:
-        result = generate_cv.generate_for_job(job_id, on_progress=on_progress)
+        with propagate_attributes(session_id=session_id or source, trace_name=source):
+            result = generate_cv.generate_for_job(job_id, on_progress=on_progress)
     except Exception as e:
         _set_status(source, "error", error=str(e))
         return
@@ -1557,8 +1568,9 @@ def _do_generate_selected(job_ids):
     total = len(job_ids)
     _set_status(source, "running", count=0)
     failed = []
+    session_id = f"{source}-{uuid.uuid4().hex[:8]}"  # one Langfuse session for the whole batch
     for i, jid in enumerate(job_ids):
-        _do_generate_cv(jid)
+        _do_generate_cv(jid, session_id=session_id)
         if _harvest_status.get(f"generate_cv_{jid}", {}).get("state") == "error":
             failed.append(str(jid))
         _set_status(source, "running", count=i + 1)
