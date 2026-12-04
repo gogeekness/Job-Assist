@@ -276,6 +276,7 @@ def _parse_json_response(text: str) -> dict:
 
 # ── Anthropic (Claude) ─────────────────────────────────────────────────────────
 
+@observe(as_type="generation", name="anthropic_rate")
 def _anthropic_rate(job: dict, cv_blocks: list) -> dict:
     """Requires: pip3.12 install anthropic --break-system-packages, and an
     API key saved on the active profile (Settings -> LLM Connection)."""
@@ -287,19 +288,26 @@ def _anthropic_rate(job: dict, cv_blocks: list) -> dict:
     if not cfg["anthropic_api_key"]:
         raise RuntimeError("Set an Anthropic API key (Settings -> LLM Connection) to use LLM_BACKEND=anthropic")
 
+    prompt = _build_prompt(job, cv_blocks)
     client = anthropic.Anthropic(api_key=cfg["anthropic_api_key"])
     msg = client.messages.create(
         model=cfg["anthropic_model"],
         max_tokens=600,
-        messages=[{"role": "user", "content": _build_prompt(job, cv_blocks)}],
+        messages=[{"role": "user", "content": prompt}],
     )
-    result = _parse_json_response(msg.content[0].text)
+    text = msg.content[0].text
+    get_client().update_current_generation(
+        model=cfg["anthropic_model"], input=prompt, output=text,
+        usage_details={"input": msg.usage.input_tokens, "output": msg.usage.output_tokens},
+    )
+    result = _parse_json_response(text)
     result["backend"] = "anthropic"
     return result
 
 
 # ── OpenAI ─────────────────────────────────────────────────────────────────────
 
+@observe(as_type="generation", name="openai_rate")
 def _openai_rate(job: dict, cv_blocks: list) -> dict:
     """Requires: pip3.12 install openai --break-system-packages, and an
     API key saved on the active profile (Settings -> LLM Connection)."""
@@ -311,19 +319,26 @@ def _openai_rate(job: dict, cv_blocks: list) -> dict:
     if not cfg["openai_api_key"]:
         raise RuntimeError("Set an OpenAI API key (Settings -> LLM Connection) to use LLM_BACKEND=openai")
 
+    prompt = _build_prompt(job, cv_blocks)
     client = OpenAI(api_key=cfg["openai_api_key"])
     resp = client.chat.completions.create(
         model=cfg["openai_model"],
         max_tokens=600,
-        messages=[{"role": "user", "content": _build_prompt(job, cv_blocks)}],
+        messages=[{"role": "user", "content": prompt}],
     )
-    result = _parse_json_response(resp.choices[0].message.content)
+    text = resp.choices[0].message.content
+    get_client().update_current_generation(
+        model=cfg["openai_model"], input=prompt, output=text,
+        usage_details={"input": resp.usage.prompt_tokens, "output": resp.usage.completion_tokens},
+    )
+    result = _parse_json_response(text)
     result["backend"] = "openai"
     return result
 
 
 # ── Custom (any OpenAI-compatible endpoint) ────────────────────────────────────
 
+@observe(as_type="generation", name="custom_rate")
 def _custom_rate(job: dict, cv_blocks: list) -> dict:
     """A freeform slot for any self-hosted or third-party server that
     speaks the OpenAI chat-completions API shape (POST /v1/chat/completions,
@@ -347,11 +362,18 @@ def _custom_rate(job: dict, cv_blocks: list) -> dict:
     # _parse_json_response's None guard for what happens if a model
     # still exhausts this, and generate_cv.py's _call_llm for the same
     # floor used everywhere else on this backend).
+    prompt = _build_prompt(job, cv_blocks)
     data = custom_chat_completion(
-        [{"role": "user", "content": _build_prompt(job, cv_blocks)}],
+        [{"role": "user", "content": prompt}],
         cfg["custom_min_tokens"], cfg,
     )
-    result = _parse_json_response(data["choices"][0].get("message", {}).get("content"))
+    text = data["choices"][0].get("message", {}).get("content")
+    usage = data.get("usage", {})
+    get_client().update_current_generation(
+        model=model, input=prompt, output=text,
+        usage_details={"input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens")},
+    )
+    result = _parse_json_response(text)
     result["backend"] = "custom"
     return result
 
