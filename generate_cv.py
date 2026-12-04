@@ -22,7 +22,7 @@ from pathlib import Path
 from string import Template
 
 import jinja2
-from langfuse import observe
+from langfuse import get_client, observe
 
 import cv_bank
 import db
@@ -514,7 +514,8 @@ def _add_detail_bullet(detail_texts: list, detail_texts_raw: list, detail_ids: l
 
 def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_droppable: bool = False,
                            llm_recommendation: dict = None, llm_placement: dict = None,
-                           excluded_ids: set = None, bullets: list = None):
+                           excluded_ids: set = None, bullets: list = None,
+                           unguarded_periods: set = None):
     """Every real position from the CSV career timeline, in chronological
     order (most recent first) -- not filtered down to whichever employers
     happen to score well against this job. Each position always shows its
@@ -533,6 +534,12 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
     considered call than which bullets fill it, so an overflowing page
     should degrade to the algorithmic budget system for bullet counts
     without also throwing out the LLM's placement reasoning.
+
+    `unguarded_periods` switches off the anchor/core priority-tier
+    guardrail for those positions, so the LLM's "earlier" call stands.
+    The fit loop's last lever: it adds the oldest guardrail-kept
+    position here when nothing else gets the CV down to 2 pages. Each
+    group's "guardrail_kept" flag says which positions are candidates.
 
     `bullets` should be the active profile's store (cv_bank.build_bullet_store())
     -- defaults to loading it fresh if not given, so this stays usable for
@@ -663,16 +670,20 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
         # "Priority guidance" text in generate_cv.txt). A single
         # LLM placement call doesn't reliably weigh that subtle a hint
         # against the rest of the prompt -- so when the LLM says "earlier"
-        # for one of these positions but this job's own keyword evidence
-        # against it already clears its earlier_threshold (real, objective
-        # relevance, not just recency), trust the human calibration +
-        # evidence over that one call's compliance and keep it full. Off
+        # for one of these positions, trust the human calibration over
+        # that one call and keep it full. Deliberately NOT gated on this
+        # job's keyword score clearing earlier_threshold: on a job that
+        # matches the bullet bank poorly (e.g. a test-automation posting)
+        # every core role scores low, and gating on score sent them all to
+        # "Earlier", leaving a CV with only the newest roles in full. Off
         # in "llm" generation_mode() -- that band means the profile owner
         # wants the model's own call trusted as-is, guardrail included.
+        guardrail_kept = False
         if (is_earlier and pos_placement == "earlier" and mode != "llm"
                 and target.get("priority_tier") in ("anchor", "core")
-                and pos_score >= target.get("earlier_threshold", EARLIER_SCORE_THRESHOLD)):
+                and pos["period"] not in (unguarded_periods or ())):
             is_earlier = False
+            guardrail_kept = True
 
         # Same safety net, opposite direction: a "situational"/"minor"
         # position is the profile owner's own calibration that it should
@@ -747,6 +758,8 @@ def build_position_groups(job: dict, jtext: str, trim_level: int = 0, drop_dropp
             # didn't happen to repeat much CV jargon, not that the
             # position itself is stale.
             "earlier": final_earlier,
+            "guardrail_kept": guardrail_kept and not final_earlier,
+            "period_raw": pos["period"],  # unescaped -- matches unguarded_periods
         })
     return groups
 
@@ -788,9 +801,13 @@ def build_skill_categories(bullets: list, jtext: str = "") -> list:
         # a category earns its place either by being genuinely well
         # stocked (3+ real items) or, if thin, by this job actually
         # asking for it -- a thin, job-irrelevant category reads as
-        # filler and is dropped rather than shown half-empty
+        # filler and is dropped rather than shown half-empty. Counts
+        # `matched`, not `items`: a skill hidden only because it restates
+        # the label (e.g. "linux" under "Linux Administration") is still
+        # real evidence for the category -- counting `items` dropped
+        # Linux Administration from Linux CVs with just debian+ubuntu left.
         job_relevant = any(cv_bank._kw_in_text(kw, jtext_lower) for kw in keywords)
-        if len(items) < 3 and not job_relevant:
+        if len(matched) < 3 and not job_relevant:
             continue
         # two keyword spellings (e.g. "tcp/ip" and "tcp ip") can share
         # one display name -- show it once, not once per spelling
@@ -839,7 +856,7 @@ def build_skill_categories(bullets: list, jtext: str = "") -> list:
     return categories
 
 
-@observe(name="_call_llm")
+@observe(as_type="generation", name="_call_llm")
 def _call_llm(prompt: str, max_tokens: int = 200, on_progress=None) -> str:
     """Shared backend dispatch for llm_recommend_bullets/generate_intro/
     generate_cover_letter. Returns the raw (un-escaped) model text, or
@@ -862,6 +879,10 @@ def _call_llm(prompt: str, max_tokens: int = 200, on_progress=None) -> str:
             messages=[{"role": "user", "content": prompt}],
         )
         text = msg.content[0].text.strip()
+        get_client().update_current_generation(
+            model=cfg["anthropic_model"], input=prompt, output=text,
+            usage_details={"input": msg.usage.input_tokens, "output": msg.usage.output_tokens},
+        )
         if on_progress:
             on_progress(len(text.split()))
         return text
@@ -877,6 +898,10 @@ def _call_llm(prompt: str, max_tokens: int = 200, on_progress=None) -> str:
         if not text:
             raise RuntimeError(f"openai returned no answer text (finish_reason={resp.choices[0].finish_reason!r})")
         text = text.strip()
+        get_client().update_current_generation(
+            model=cfg["openai_model"], input=prompt, output=text,
+            usage_details={"input": resp.usage.prompt_tokens, "output": resp.usage.completion_tokens},
+        )
         if on_progress:
             on_progress(len(text.split()))
         return text
@@ -919,6 +944,11 @@ def _call_llm(prompt: str, max_tokens: int = 200, on_progress=None) -> str:
             raise RuntimeError(f"custom backend returned no answer text (finish_reason={choice.get('finish_reason')!r}) "
                                 f"-- if this is a reasoning model, try raising \"Min. tokens per response\" in Settings.")
         text = text.strip()
+        usage = data.get("usage", {})
+        get_client().update_current_generation(
+            model=cfg["custom_model"], input=prompt, output=text,
+            usage_details={"input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens")},
+        )
         if on_progress:
             on_progress(len(text.split()))
         return text
@@ -932,6 +962,7 @@ def _call_llm(prompt: str, max_tokens: int = 200, on_progress=None) -> str:
                          timeout=timeout, stream=True)
         resp.raise_for_status()
         pieces = []
+        final_chunk = {}
         for line in resp.iter_lines():
             if not line:
                 continue
@@ -942,8 +973,14 @@ def _call_llm(prompt: str, max_tokens: int = 200, on_progress=None) -> str:
                 if on_progress:
                     on_progress(1)  # one streamed chunk ~= one token
             if chunk.get("done"):
+                final_chunk = chunk
                 break
-        return "".join(pieces).strip()
+        text = "".join(pieces).strip()
+        get_client().update_current_generation(
+            model=model, input=prompt, output=text,
+            usage_details={"input": final_chunk.get("prompt_eval_count"), "output": final_chunk.get("eval_count")},
+        )
+        return text
     raise ValueError(f"no real LLM for backend={backend!r}")
 
 
@@ -1453,10 +1490,18 @@ def generate_for_job(job_id: int, on_progress=None) -> dict:
     drop_droppable = False
     excluded_ids = set()
     weak_drop_count = 0
+    unguarded_periods = set()
     attempts = []
     intro = None
 
-    for attempt in range(1, MAX_FIT_ITERATIONS + 1):
+    # Each guardrail demotion (see the end of the loop) resets the other
+    # levers and earns a fresh MAX_FIT_ITERATIONS budget, so the
+    # remaining full entries get their bullets back before trimming
+    # starts over.
+    max_attempts = MAX_FIT_ITERATIONS
+    attempt = 0
+    while attempt < max_attempts:
+        attempt += 1
         # the LLM's bullet picks get exactly one shot (attempt 1); if it
         # doesn't fit, retries degrade to the algorithmic fixed-target
         # system for WHICH bullets to show rather than trying to
@@ -1468,7 +1513,8 @@ def generate_for_job(job_id: int, on_progress=None) -> dict:
         use_llm = llm_recommendation if attempt == 1 else None
         groups = build_position_groups(job, jtext, trim_level=trim_level, drop_droppable=drop_droppable,
                                         llm_recommendation=use_llm, llm_placement=llm_recommendation,
-                                        excluded_ids=excluded_ids, bullets=bullets)
+                                        excluded_ids=excluded_ids, bullets=bullets,
+                                        unguarded_periods=unguarded_periods)
         if intro is None:  # only generate once (short summary text, unaffected by bullet trimming) -- avoids repeat LLM calls across retries
             intro = generate_intro(job, groups, profile_data, on_progress=_bump)
         tex_content = render_tex_single(job, profile_data, groups, skill_categories, intro)
@@ -1478,6 +1524,7 @@ def generate_for_job(job_id: int, on_progress=None) -> dict:
         attempts.append({"attempt": attempt, "used_llm_recommendation": use_llm is not None,
                           "trim_level": trim_level, "drop_droppable": drop_droppable,
                           "excluded_count": len(excluded_ids),
+                          "unguarded_count": len(unguarded_periods),
                           "page_count": result["page_count"], "overfull_vbox": result["overfull_vbox"]})
 
         if not result["ok"]:
@@ -1506,7 +1553,18 @@ def generate_for_job(job_id: int, on_progress=None) -> dict:
         elif not drop_droppable:
             drop_droppable = True
         else:
-            break
+            # Last lever: hand the oldest position the anchor/core
+            # guardrail kept full back to the LLM's "earlier" call, then
+            # start the cheaper levers over with that space freed up.
+            kept = [g for g in groups if g.get("guardrail_kept")]
+            if not kept:
+                break
+            unguarded_periods.add(kept[-1]["period_raw"])  # groups are newest-first
+            trim_level = 0
+            drop_droppable = False
+            excluded_ids = set()
+            weak_drop_count = 0
+            max_attempts = attempt + MAX_FIT_ITERATIONS
 
     cover_letter_dir = profile_mod.generated_cover_letter_dir() / dir_name
     cover_letter_dir.mkdir(parents=True, exist_ok=True)
