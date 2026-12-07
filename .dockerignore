@@ -1,0 +1,27 @@
+.git
+.venv
+__pycache__
+*.pyc
+.idea
+
+# runtime data -- mounted in at runtime, not baked into the image
+jobs.db
+jobs.db.bak-*
+generated/
+backups/
+active-settings/
+
+# personal data -- never bake this in; mount as a volume instead
+.env
+profiles/*
+!profiles/_skeleton/
+LateX_Docs
+CVs_Job_Dos
+
+# credentials -- same rule as .gitignore, belt and suspenders
+*.pem
+*.pfx
+id_rsa*
+id_ecdsa*
+known_hosts*
+authorized_keys
