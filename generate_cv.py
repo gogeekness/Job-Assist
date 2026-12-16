@@ -133,11 +133,13 @@ SECTION_LABELS = {
     "en": {"details": "Details:", "nationality": "Nationality:", "links": "Links:",
            "skills": "Skills:", "education": "Education:", "certificates": "Certificates:",
            "languages": "Languages:", "profile": "Profile", "experience": "Experience",
-           "earlier": "Earlier", "current_project": "Current Project"},
+           "earlier": "Earlier", "current_project": "Current Project",
+           "current_projects": "Current Projects"},
     "de": {"details": "Kontakt:", "nationality": "Staatsangehörigkeit:", "links": "Links:",
            "skills": "Kenntnisse:", "education": "Ausbildung:", "certificates": "Zertifikate:",
            "languages": "Sprachen:", "profile": "Profil", "experience": "Erfahrung",
-           "earlier": "Frühere Positionen", "current_project": "Aktuelles Projekt"},
+           "earlier": "Frühere Positionen", "current_project": "Aktuelles Projekt",
+           "current_projects": "Aktuelle Projekte"},
 }
 
 # A profile can pin a specific bullet into the CV whenever the job
@@ -925,11 +927,26 @@ def generate_cover_letter(job: dict, groups: list, profile: dict, on_progress=No
     return fallback
 
 
+def _intro_fallback_text(lang: str, base: str, top_employers_raw: list) -> str:
+    """The template intro sentence used both on the stub backend and when
+    a real backend's LLM call raises -- kept in one place so the two
+    call sites can't drift apart on language (see generate_intro)."""
+    if lang == "de":
+        employers_txt = ", ".join(top_employers_raw) if top_employers_raw else "produktiven Linux-Umgebungen"
+        return (f"{base} mit praktischer Erfahrung bei {employers_txt}, mit Fokus auf zuverlässige, "
+                f"automatisierte Infrastruktur, relevant für diese Rolle.")
+    employers_txt = ", ".join(top_employers_raw) if top_employers_raw else "production Linux environments"
+    return (f"{base} with hands-on experience across {employers_txt}, focused on reliable, "
+            f"automated infrastructure relevant to this role.")
+
+
 def generate_intro(job: dict, groups: list, profile: dict, on_progress=None) -> str:
     """One small LLM call for a factual intro paragraph, prompted to use
     only the selected bullets/skills (which already come from the active
     profile's bullet bank, see generate_for_job) -- falls back to a
-    template sentence on the stub backend (default, no API calls)."""
+    template sentence (in the active profile's own language, see
+    _intro_fallback_text) on the stub backend or if a real backend's LLM
+    call raises."""
     backend = profile_mod.llm_config()["llm_backend"]
     lang = _active_lang()
     # Only ever draw from positions actually shown as full entries in the
@@ -945,17 +962,7 @@ def generate_intro(job: dict, groups: list, profile: dict, on_progress=None) -> 
 
     if backend == "stub":
         base = profile.get("default_title", "Senior Linux Administrator")
-        if lang == "de":
-            employers_txt = ", ".join(top_employers_raw) if top_employers_raw else "produktiven Linux-Umgebungen"
-            return latex_escape(
-                f"{base} mit praktischer Erfahrung bei {employers_txt}, mit Fokus auf zuverlässige, "
-                f"automatisierte Infrastruktur, relevant für diese Rolle."
-            )
-        employers_txt = ", ".join(top_employers_raw) if top_employers_raw else "production Linux environments"
-        return latex_escape(
-            f"{base} with hands-on experience across {employers_txt}, focused on reliable, "
-            f"automated infrastructure relevant to this role."
-        )
+        return latex_escape(_intro_fallback_text(lang, base, top_employers_raw))
 
     highlights = "\n".join(
         ["- " + g["summary_raw"] for g in by_relevance[:3]] +
@@ -972,8 +979,7 @@ def generate_intro(job: dict, groups: list, profile: dict, on_progress=None) -> 
         pass
 
     base = profile.get("default_title", "Senior Linux Administrator")
-    employers_txt = ", ".join(top_employers_raw) if top_employers_raw else "production Linux environments"
-    return latex_escape(f"{base} with hands-on experience across {employers_txt}.")
+    return latex_escape(_intro_fallback_text(lang, base, top_employers_raw))
 
 
 def _tex_env(template_dir: Path, variable_delims=(r"\VAR{", "}")) -> jinja2.Environment:
@@ -1057,7 +1063,8 @@ def render_tex_single(job: dict, profile: dict, groups: list,
         certificates=[{"name": latex_escape(c["name"]), "id": latex_escape(c["id"]), "date": latex_escape(c["date"])}
                       for c in profile.get("certificates", [])],
         projects=[{"title": latex_escape(p["title"]), "period": latex_escape(p["period"]),
-                   "location": latex_escape(p["location"]), "summary": latex_escape(p["summary"])}
+                   "location": latex_escape(p["location"]), "summary": latex_escape(p["summary"]),
+                   "url": p.get("url", ""), "link_label": latex_escape(p.get("link_label", ""))}
                   for p in profile.get("projects", [])],
         skill_categories=skill_categories,
         full_groups=full_groups,
