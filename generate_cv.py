@@ -430,12 +430,30 @@ def llm_recommend_bullets(job: dict, timeline: list, on_progress=None):
 # RARE, concrete marker -- the same scale figure ("50+ servers" said
 # twice) or the same named tier ("Tier 3" said twice) -- which is a much
 # higher-precision signal than overall wording overlap.
+#
+# German nouns compound without a space ("Produktionssystemen" has no word
+# boundary before "system") and this profile's German bullets write tiers
+# hyphenated ("Tier-3-Linux...") rather than spaced -- both silently defeated
+# the original English/spaced-only patterns below, so German near-duplicates
+# (e.g. the same "500" headline repeated in a position's summary and detail
+# line) went undetected while the identical English bullets were caught
+# fine. The noun group now also accepts a few German stems and tolerates a
+# compound prefix glued directly in front of the stem; the trailing
+# boundary is `\w*` instead of `s?\b` to swallow German case/plural endings
+# ("systeme", "systemen", "server" unchanged). _NOTABLE_PERCENT_RE is a
+# separate, narrower marker: a bare percentage ("30%") is as much a
+# repeatable headline fact as a scale figure, even with no noun nearby (the
+# Operational Services Ansible/Bash bullets both close on "... 30%
+# reduziert" about different things, which reads as repetitive regardless).
 _NOTABLE_NUM_RE = re.compile(
-    r"\b(\d+)\+?\s*(?:[a-z]+\s+){0,4}?"
-    r"(server|system|case|problem|cluster|node|machine|escalation|endpoint|tape|vm|deployment)s?\b",
+    r"\b(\d[\d.,]*)\+?\s*(?:[a-zäöüß]+[\s-]+){0,4}?"
+    r"[a-zäöüß]*?"
+    r"(server|system|f[aä]ll|cluster|knoten|maschine|eskalation|endpunkt|band|vm|deployment|"
+    r"case|problem|node|machine|escalation|endpoint|tape)\w*",
     re.I,
 )
-_NOTABLE_TIER_RE = re.compile(r"\btier\s*\d+\b", re.I)
+_NOTABLE_TIER_RE = re.compile(r"\btier[\s-]*\d+\b", re.I)
+_NOTABLE_PERCENT_RE = re.compile(r"\b(\d+)\s?%")
 
 _OVERLAP_STOPWORDS = frozenset(
     "a an the and or of to for with on in at as by is are was were be been being "
@@ -454,7 +472,9 @@ def _notable_phrases(text: str) -> set:
     for m in _NOTABLE_NUM_RE.finditer(low):
         found.add(("num", m.group(1), m.group(2)))
     for m in _NOTABLE_TIER_RE.finditer(low):
-        found.add(("tier", m.group(0).replace(" ", "")))
+        found.add(("tier", m.group(0).replace(" ", "").replace("-", "")))
+    for m in _NOTABLE_PERCENT_RE.finditer(low):
+        found.add(("pct", m.group(1)))
     return found
 
 

@@ -71,3 +71,16 @@ def test_categories_ordered_job_relevant_first_then_by_prominence(monkeypatch):
                          "bash", "python", "perl"])
     cats = gc.build_skill_categories(bullets, jtext="Must have strong routing skills.")
     assert [c["label"] for c in cats] == ["Networking", "Cloud", "Scripting"]
+
+
+def test_label_restating_skill_counts_toward_minimum(monkeypatch):
+    # "linux" is hidden from the printed list (it restates the label) but
+    # still counts as evidence, so linux+debian+ubuntu keeps the category.
+    monkeypatch.setattr(gc, "skill_categories_config",
+                         lambda: [("Linux Administration", ["linux", "debian", "ubuntu"])])
+    monkeypatch.setattr(gc.cv_bank, "keyword_weights", lambda: {})
+
+    bullets = _bullets(["linux", "debian", "ubuntu"])
+    cats = gc.build_skill_categories(bullets, jtext="We need a Python developer.")
+    assert len(cats) == 1
+    assert cats[0]["skills"] == ["Debian", "Ubuntu"]
