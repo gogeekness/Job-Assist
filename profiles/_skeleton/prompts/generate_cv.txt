@@ -45,6 +45,12 @@ monitoring-heavy posting even if its prose doesn't happen to repeat the job's ex
 ★-marked bullets for a "full" position (there are usually two per position, one of which is already
 your summary pick) unless a more directly relevant bullet from the same position makes one genuinely
 redundant -- but a ★ is a reason to include that bullet, never a reason to stop picking others.
+Avoid picking two bullets (detail or summary) for the same position that restate the same core fact
+in different words -- e.g. two bullets both built around the same headline number ("50+ servers" said
+twice) or the same named responsibility ("Tier 3 escalations" said twice) add nothing the second time.
+When two candidates compete for the same underlying fact, keep only the one that contributes the most
+distinct, concrete detail (a specific tool, outcome, or scope the other doesn't mention) and drop the
+other in favor of a bullet that covers different ground.
 
 Balance check before you answer: a CV where every position is "full", or where every position but one
 is "earlier", is a bad answer for a real, mixed career history -- it means you're not actually weighing

@@ -1,6 +1,20 @@
+Here are real cover letters the candidate has actually written themselves in the past -- for voice and
+tone only, not facts (their company names, job titles, and achievements belong to those applications,
+not this one). Match how they actually write: direct, plain, concrete sentences, not polished marketing
+prose. Don't borrow their specific phrasing or sentence openers verbatim, but write at the same register
+-- someone reading both letters back to back should recognize the same person wrote them.
+$examples
+
 Fill in exactly three paragraph-sized blanks for a cover letter. Output ONLY these three
 blocks, each starting on its own line with its label, nothing else:
-OPENING: <about 3 sentences, first-person -- express genuine interest in this specific role and company>
+OPENING: <2-3 sentences. Do NOT start with "I am" or any variant of "I am applying/writing/excited to apply"
+  -- that is the most generic cover-letter opener there is. Instead, open with a confident claim: identify
+  the 2-3 things this job description most needs, and state in one sentence that the candidate's career has
+  given them exactly that range -- drawn from the real material below, tailored to this job, never copied
+  unchanged:
+  $identity_theme
+  Then connect that claim to this specific opportunity in a polished, professional second sentence -- not a
+  casual transition like "that's why I'm applying" -- and name the job title ($title) once>
 BODY: <about 4 sentences -- make the case for the candidate using ONLY the real facts below, weaving in
 2-3 concrete achievements tied to what this job actually needs. Paraphrase naturally, don't just copy a
 fact verbatim>
@@ -9,6 +23,7 @@ company that invites a reply>
 Write all three blocks in $language.
 
 Real facts to draw from (factual only, never invent anything beyond this):
+$achievement_mode_note
 $achievements
 
 Job: $title at $company
