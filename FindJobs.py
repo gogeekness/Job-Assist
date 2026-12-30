@@ -559,7 +559,12 @@ def cleanup_old_jobs(days: int) -> int:
 _GENERATED_ROOTS = [(BASE / "generated").resolve(), (BASE / "profiles").resolve()]
 
 def _under_generated_root(path: Path) -> bool:
-    return any(root in path.parents for root in _GENERATED_ROOTS)
+    # plus the active profile's two output folders (config.json "output_dir"
+    # may be outside the repo) -- only those two, never their parent, which
+    # can hold hand-written documents
+    roots = _GENERATED_ROOTS + [profile.generated_cv_dir().resolve(),
+                                profile.generated_cover_letter_dir().resolve()]
+    return any(root in path.parents for root in roots)
 
 def upsert_job(conn, rec: dict, skip_filters: bool = False):
     # Locked-in filtering rule: non-Germany EU postings must be English --

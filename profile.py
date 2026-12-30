@@ -131,12 +131,21 @@ def job_state_db_path() -> Optional[Path]:
     d = active_profile_dir()
     return (d / "job_state.db") if d else None
 
-def generated_cv_dir() -> Path:
+def output_base_dir() -> Optional[Path]:
+    """Where this profile's generated files go: config.json's "output_dir"
+    if set, else the profile folder itself. None with no profile active."""
     d = active_profile_dir()
+    if not d:
+        return None
+    custom = str(load_config().get("output_dir") or "").strip()
+    return Path(custom).expanduser() if custom else d
+
+def generated_cv_dir() -> Path:
+    d = output_base_dir()
     return (d / "generated_cvs") if d else (BASE / "generated")
 
 def generated_cover_letter_dir() -> Path:
-    d = active_profile_dir()
+    d = output_base_dir()
     return (d / "generated_cover_letters") if d else (BASE / "generated")
 
 def identity_theme_path() -> Path:
